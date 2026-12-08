@@ -199,6 +199,11 @@ class MainActivity : Activity() {
 
         setContentView(root)
         hideSystemUi()
+
+        // Comprobar automáticamente al abrir si hay una versión más reciente en GitHub
+        AppUpdater.checkForUpdate(this, silent = true) { status ->
+            updateStatusView.text = status
+        }
     }
 
     private fun playClick() {

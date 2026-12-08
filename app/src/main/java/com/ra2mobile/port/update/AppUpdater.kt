@@ -34,8 +34,8 @@ object AppUpdater {
         }
     }
 
-    fun checkForUpdate(activity: Activity, onStatus: (String) -> Unit) {
-        onStatus("Buscando actualizaciones...")
+    fun checkForUpdate(activity: Activity, silent: Boolean = false, onStatus: (String) -> Unit) {
+        if (!silent) onStatus("Buscando actualizaciones...")
         Thread {
             try {
                 val conn = (URL(LATEST_RELEASE_URL).openConnection() as HttpURLConnection).apply {
@@ -48,8 +48,8 @@ object AppUpdater {
 
                 val code = conn.responseCode
                 if (code != 200) {
-                    activity.runOnUiThread {
-                        onStatus("No se pudo comprobar (HTTP $code)")
+                    if (!silent) {
+                        activity.runOnUiThread { onStatus("No se pudo comprobar (HTTP $code)") }
                     }
                     return@Thread
                 }
@@ -77,18 +77,20 @@ object AppUpdater {
 
                 activity.runOnUiThread {
                     if (apkUrl.isNullOrBlank()) {
-                        onStatus("No hay APK publicado aún.")
+                        if (!silent) onStatus("No hay APK publicado aún.")
                     } else if (isNewer(remoteVer, currentVer)) {
                         onStatus("¡Nueva versión $latestTag disponible!")
                         showUpdateDialog(activity, latestTag, releaseNotes, apkUrl, onStatus)
-                    } else {
+                    } else if (!silent) {
                         onStatus("Ya tienes la última versión (v$currentVer).")
                         Toast.makeText(activity, "Tu app ya está actualizada (v$currentVer)", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
-                activity.runOnUiThread {
-                    onStatus("Error de conexión: ${e.message ?: "sin internet"}")
+                if (!silent) {
+                    activity.runOnUiThread {
+                        onStatus("Error de conexión: ${e.message ?: "sin internet"}")
+                    }
                 }
             }
         }.start()
