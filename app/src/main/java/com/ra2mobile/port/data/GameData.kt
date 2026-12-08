@@ -37,6 +37,9 @@ data class InfantryDef(
     val range: Float,
     val cooldown: Float,
     val spritePath: String,
+    val frameSize: Int,
+    val directions: Int,
+    val animRows: Int,
     val cameoPath: String
 )
 
@@ -145,6 +148,9 @@ class GameCatalog(
                         range = o.getDouble("range").toFloat(),
                         cooldown = o.getDouble("cooldown").toFloat(),
                         spritePath = o.getString("sprite"),
+                        frameSize = o.optInt("frame_size", 48),
+                        directions = o.optInt("directions", 8),
+                        animRows = o.optInt("anim_rows", 4),
                         cameoPath = o.optString("cameo", "")
                     )
                 )

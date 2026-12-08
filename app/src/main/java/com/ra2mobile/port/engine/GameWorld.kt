@@ -54,7 +54,10 @@ class UnitInstance(
     var attackTargetUnitId: Int? = null
     var attackTargetBuildingId: Int? = null
     var fireTimer: Float = 0f
-    var facingDir: Int = 0 // 0..7 (N, NE, E, SE, S, SW, W, NW)
+    var facingDir: Int = 0 // 0..(directions-1)
+    var animTimer: Float = 0f
+    var isMoving: Boolean = false
+    var controlGroup: Int = 0 // 0 = ninguno, 1..3 = grupo táctico
 
     // Estado de cosechador
     var cargo: Int = 0
@@ -62,7 +65,8 @@ class UnitInstance(
 
     val isAlive: Boolean get() = hp > 0
     val spritePath: String get() = if (isVehicle) vehicleDef!!.spritePath else infantryDef!!.spritePath
-    val frameSize: Int get() = vehicleDef?.frameSize ?: 0
+    val frameSize: Int get() = if (isVehicle) (vehicleDef?.frameSize ?: 72) else (infantryDef?.frameSize ?: 48)
+    val directions: Int get() = if (isVehicle) (vehicleDef?.directions ?: 16) else (infantryDef?.directions ?: 8)
 }
 
 /**
@@ -358,6 +362,7 @@ class GameWorld(
     private fun updateUnits(dt: Float) {
         for (u in units) {
             if (!u.isAlive) continue
+            u.isMoving = false
             if (u.fireTimer > 0f) u.fireTimer -= dt
 
             if (u.isHarvester && !u.hasMoveOrder) {
@@ -522,6 +527,8 @@ class GameWorld(
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
         if (dist < 0.2f) return true
 
+        u.isMoving = true
+        u.animTimer += dt * 7.5f
         updateFacing(u, dx, dy)
         val step = min(dist, u.speed * dt)
         u.x = (u.x + (dx / dist) * step).coerceIn(0.8f, mapSize - 1.2f)
@@ -530,10 +537,27 @@ class GameWorld(
     }
 
     private fun updateFacing(u: UnitInstance, dx: Float, dy: Float) {
-        // Convertir vector de mundo a 8 direcciones (0..7)
+        val dirs = max(1, u.directions)
         val angle = atan2(dy.toDouble(), dx.toDouble())
         val norm = ((angle / (2.0 * Math.PI)) + 1.0) % 1.0
-        u.facingDir = (norm * 8.0).roundToInt() % 8
+        u.facingDir = (norm * dirs).roundToInt() % dirs
+    }
+
+    fun scatterSelectedUnits() {
+        var count = 0
+        for (u in units) {
+            if (u.owner == "player" && u.selected && u.isAlive) {
+                val ox = (Random.nextFloat() * 4.4f) - 2.2f
+                val oy = (Random.nextFloat() * 4.4f) - 2.2f
+                u.targetX = (u.x + ox).coerceIn(1f, mapSize - 2f)
+                u.targetY = (u.y + oy).coerceIn(1f, mapSize - 2f)
+                u.hasMoveOrder = true
+                u.attackTargetUnitId = null
+                u.attackTargetBuildingId = null
+                count++
+            }
+        }
+        if (count > 0) statusMessage = "Dispersando $count unidad(es)."
     }
 
     private fun updateProjectilesAndExplosions(dt: Float) {
