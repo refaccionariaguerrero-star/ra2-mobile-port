@@ -17,7 +17,9 @@ class GameActivity : Activity() {
         super.onCreate(savedInstanceState)
         val playerFaction = intent.getStringExtra("faction") ?: "allies"
         val catalog = GameCatalog.load(this)
-        gameView = GameView(this, catalog, playerFaction)
+        gameView = GameView(this, catalog, playerFaction) {
+            runOnUiThread { finish() }
+        }
         setContentView(gameView)
         hideSystemUi()
     }
