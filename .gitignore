@@ -1,0 +1,12 @@
+# Gradle / Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Python caches
+__pycache__/
+*.pyc
