@@ -2,6 +2,7 @@ package com.ra2mobile.port
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -29,6 +30,7 @@ class MainActivity : Activity() {
     private var selectedFaction = "allies"
     private var soundPool: SoundPool? = null
     private var clickSoundId: Int = 0
+    private var scrollContainerRef: ScrollView? = null
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
@@ -185,17 +187,9 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             addView(menuPanel)
         }
+        scrollContainerRef = scrollContainer
 
-        val panelLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.END or Gravity.CENTER_VERTICAL
-        ).apply {
-            rightMargin = dp(18)
-            topMargin = dp(8)
-            bottomMargin = dp(8)
-        }
-        root.addView(scrollContainer, panelLp)
+        root.addView(scrollContainer, buildMenuLayoutParams(resources.configuration.orientation))
 
         setContentView(root)
         hideSystemUi()
@@ -204,6 +198,35 @@ class MainActivity : Activity() {
         AppUpdater.checkForUpdate(this, silent = true) { status ->
             updateStatusView.text = status
         }
+    }
+
+    private fun buildMenuLayoutParams(orientation: Int): FrameLayout.LayoutParams {
+        return if (orientation == Configuration.ORIENTATION_PORTRAIT) {
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            ).apply {
+                bottomMargin = dp(36)
+                topMargin = dp(16)
+            }
+        } else {
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            ).apply {
+                rightMargin = dp(18)
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        scrollContainerRef?.layoutParams = buildMenuLayoutParams(newConfig.orientation)
+        hideSystemUi()
     }
 
     private fun playClick() {

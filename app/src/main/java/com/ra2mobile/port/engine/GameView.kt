@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.SoundPool
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
@@ -24,9 +26,26 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Motor gráfico isométrico en tiempo real (SurfaceView a 60 FPS) + Barra Lateral (Sidebar)
- * adaptable en dp para celular, cola táctil sin bloqueos (respuesta instantánea),
- * menú de pausa, mini-radar interactivo, explosiones .SHP animadas y audio SoundPool.
+ * Marcador animado en el suelo al dar una orden (anillo verde de movimiento o mira roja de ataque).
+ */
+private class OrderMarker(
+    val gx: Float,
+    val gy: Float,
+    val isAttack: Boolean,
+    var life: Float = 0.55f,
+    val maxLife: Float = 0.55f
+)
+
+/**
+ * Motor gráfico isométrico en tiempo real (SurfaceView a 60 FPS) adaptable a
+ * orientación Horizontal (panel lateral derecho) y Vertical (panel inferior ergonómico),
+ * con gestos táctiles completos:
+ * - Arrastre normal: mover cámara
+ * - Mantener presionado (~260ms) + arrastrar: recuadro verde de selección automático
+ * - Doble toque en unidad: selecciona todas las unidades del mismo tipo en pantalla
+ * - Pellizco (2 dedos) o botones +/-: zoom centrado hasta 3.2x
+ * - Confirmación segura (✓ Construir / ✕ Cancelar) al colocar edificios
+ * - Feedback visual de órdenes (anillos verdes / mira roja) y barra contextual
  */
 class GameView(
     context: Context,
@@ -36,14 +55,11 @@ class GameView(
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
 
     private var world = GameWorld(catalog, playerFaction)
-
-    // Cola lock-free: onTouchEvent nunca espera al hilo de render/VSync
     private val inputQueue = ConcurrentLinkedQueue<() -> Unit>()
+    private val orderMarkers = mutableListOf<OrderMarker>()
 
-    @Volatile
-    private var running = false
-    @Volatile
-    private var isPaused = false
+    @Volatile private var running = false
+    @Volatile private var isPaused = false
     private var renderThread: Thread? = null
 
     private val density = context.resources.displayMetrics.density
@@ -54,33 +70,38 @@ class GameView(
     private val soundIds = HashMap<String, Int>()
     private val lastSoundMs = HashMap<String, Long>()
 
-    // Cámara isométrica
+    // Cámara isométrica + inercia suave
     @Volatile private var camX = 0f
     @Volatile private var camY = 120f
+    @Volatile private var camVelX = 0f
+    @Volatile private var camVelY = 0f
     @Volatile private var zoom = 1.45f
 
     private val tileW = 92f
     private val tileH = 46f
 
-    // Terreno isométrico texturizado pre-renderizado (elimina el efecto cuadrícula y acelera a 60 FPS)
+    // Terreno pre-renderizado
     private var terrainBitmap: Bitmap? = null
     private val terrainScale = 0.65f
     private val terrainWorldW = 32f * tileW
     private val terrainWorldH = 32f * tileH
-    private val zoomInBtnRect = RectF()
-    private val zoomOutBtnRect = RectF()
 
-    // Dimensiones adaptables en dp
+    // Layout adaptable (Horizontal vs Vertical)
+    @Volatile private var isPortrait = false
     private var sidebarWidth = dp(220f)
+    private var bottomBarHeight = dp(148f)
     private var hudHeight = dp(42f)
+    private var mapViewportW = 800f
+    private var mapViewportH = 600f
 
-    // Estado de la barra lateral derecha
+    // Estado de construcción y barra
     @Volatile private var activeTab = 0 // 0=EDIF, 1=DEF, 2=INF, 3=VEH
     @Volatile private var pendingBuilding: BuildingDef? = null
     @Volatile private var previewGx: Int = -1
     @Volatile private var previewGy: Int = -1
+    @Volatile private var hasSelectedUnits = false
 
-    // Modos táctiles
+    // Gestos táctiles (long-press para recuadro + doble toque)
     @Volatile private var boxSelectMode = false
     @Volatile private var isBoxSelecting = false
     private val selectionBox = RectF()
@@ -94,25 +115,37 @@ class GameView(
     private var isScaling = false
     private val dragThresholdPx = dp(12f)
 
+    // Detección de mantener presionado (~260ms) para abrir recuadro de selección automático
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var longPressActive = false
+    private val longPressRunnable = Runnable {
+        if (!isDragging && !isScaling && !isDraggingRadar && pendingBuilding == null && !isPaused) {
+            if (downX < mapViewportW && downY > hudHeight && downY < mapViewportH) {
+                longPressActive = true
+                isBoxSelecting = true
+                selectionBox.set(downX, downY, downX, downY)
+            }
+        }
+    }
+
+    // Detección de doble toque en unidad
+    private var lastTapTimeMs = 0L
+    private var lastTapUnitId = -1
+
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 isScaling = true
+                uiHandler.removeCallbacks(longPressRunnable)
+                isBoxSelecting = false
+                longPressActive = false
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val oldZoom = zoom
                 val newZoom = (zoom * detector.scaleFactor).coerceIn(0.60f, 3.20f)
-                if (newZoom != oldZoom) {
-                    val fx = detector.focusX
-                    val fy = detector.focusY
-                    val ratio = newZoom / oldZoom
-                    camX = fx - (fx - camX) * ratio
-                    camY = fy - (fy - camY) * ratio
-                    zoom = newZoom
-                }
+                applyCenteredZoom(newZoom, detector.focusX, detector.focusY)
                 return true
             }
 
@@ -122,13 +155,7 @@ class GameView(
         }
     )
 
-    // Pinceles pre-asignados (cero asignaciones por frame)
-    private val grassPaint0 = Paint().apply { color = Color.rgb(64, 96, 50); style = Paint.Style.FILL }
-    private val grassPaint1 = Paint().apply { color = Color.rgb(86, 90, 56); style = Paint.Style.FILL }
-    private val grassPaint2 = Paint().apply { color = Color.rgb(54, 84, 44); style = Paint.Style.FILL }
-    private val roadPaint = Paint().apply { color = Color.rgb(104, 98, 84); style = Paint.Style.FILL }
-    private val subtleGrid = Paint().apply { color = Color.argb(14, 0, 0, 0); style = Paint.Style.STROKE; strokeWidth = 1f }
-
+    // Pinceles pre-asignados
     private val shadowPaint = Paint().apply { color = Color.argb(95, 10, 14, 10); style = Paint.Style.FILL }
     private val oreBasePaint = Paint().apply { color = Color.rgb(175, 130, 24); style = Paint.Style.FILL }
     private val oreMidPaint = Paint().apply { color = Color.rgb(232, 188, 44); style = Paint.Style.FILL }
@@ -139,14 +166,15 @@ class GameView(
     private val rockPaint = Paint().apply { color = Color.rgb(112, 114, 118); style = Paint.Style.FILL }
     private val rockLightPaint = Paint().apply { color = Color.rgb(148, 150, 154); style = Paint.Style.FILL }
 
-    private val selectPaint = Paint().apply { color = Color.rgb(80, 255, 110); style = Paint.Style.STROKE; strokeWidth = dp(2f) }
+    private val selectPaint = Paint().apply { color = Color.rgb(80, 255, 110); style = Paint.Style.STROKE; strokeWidth = dp(2f); isAntiAlias = true }
     private val selectFillPaint = Paint().apply { color = Color.argb(45, 80, 255, 110); style = Paint.Style.FILL }
+    private val attackMarkerPaint = Paint().apply { color = Color.rgb(255, 70, 70); style = Paint.Style.STROKE; strokeWidth = dp(2.2f); isAntiAlias = true }
     private val previewValidFill = Paint().apply { color = Color.argb(95, 60, 235, 95); style = Paint.Style.FILL }
     private val previewInvalidFill = Paint().apply { color = Color.argb(105, 245, 55, 55); style = Paint.Style.FILL }
     private val previewStroke = Paint().apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = dp(1.5f) }
-    private val ghostBmpPaint = Paint().apply { isFilterBitmap = true; alpha = 170 }
+    private val ghostBmpPaint = Paint().apply { isFilterBitmap = true; alpha = 175 }
 
-    private val hpBgPaint = Paint().apply { color = Color.argb(195, 15, 15, 15); style = Paint.Style.FILL }
+    private val hpBgPaint = Paint().apply { color = Color.argb(200, 15, 15, 15); style = Paint.Style.FILL }
     private val hpFillPaint = Paint().apply { style = Paint.Style.FILL }
     private val projPaint = Paint().apply { style = Paint.Style.STROKE; strokeWidth = dp(2.5f); isAntiAlias = true }
     private val explPaint = Paint().apply { style = Paint.Style.FILL; isAntiAlias = true }
@@ -160,30 +188,36 @@ class GameView(
     private val uiTabActivePaint = Paint().apply { color = Color.rgb(195, 145, 25); style = Paint.Style.FILL }
     private val uiModeSelectPaint = Paint().apply { color = Color.rgb(42, 160, 82); style = Paint.Style.FILL }
     private val uiPauseBtnPaint = Paint().apply { color = Color.rgb(65, 72, 92); style = Paint.Style.FILL }
-    private val uiDangerBtnPaint = Paint().apply { color = Color.rgb(155, 42, 42); style = Paint.Style.FILL }
+    private val uiDangerBtnPaint = Paint().apply { color = Color.rgb(165, 42, 42); style = Paint.Style.FILL }
 
-    // Pinceles de texto pre-asignados en dp
-    private val hudMsgPaint = Paint().apply { color = Color.rgb(255, 225, 100); textSize = dp(12f); typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
-    private val btnWhiteCenterPaint = Paint().apply { color = Color.WHITE; textSize = dp(11.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val btnBlackCenterPaint = Paint().apply { color = Color.BLACK; textSize = dp(11.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val creditTextPaint = Paint().apply { color = Color.rgb(255, 220, 60); textSize = dp(16f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val powerTextPaint = Paint().apply { textSize = dp(11f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val hudMsgPaint = Paint().apply { color = Color.rgb(255, 225, 100); textSize = dp(11.5f); typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
+    private val btnWhiteCenterPaint = Paint().apply { color = Color.WHITE; textSize = dp(11f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val btnBlackCenterPaint = Paint().apply { color = Color.BLACK; textSize = dp(11f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val creditTextPaint = Paint().apply { color = Color.rgb(255, 220, 60); textSize = dp(14.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val powerTextPaint = Paint().apply { textSize = dp(10.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
     private val costTextPaint = Paint().apply { textSize = dp(10.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val pauseTitlePaint = Paint().apply { color = Color.rgb(255, 215, 70); textSize = dp(20f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val pauseBtnTextPaint = Paint().apply { color = Color.WHITE; textSize = dp(14f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
-    private val resultBigPaint = Paint().apply { textSize = dp(28f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val pauseTitlePaint = Paint().apply { color = Color.rgb(255, 215, 70); textSize = dp(19f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val pauseBtnTextPaint = Paint().apply { color = Color.WHITE; textSize = dp(13.5f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
+    private val resultBigPaint = Paint().apply { textSize = dp(26f); typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER; isAntiAlias = true }
 
     private val diamondPath = Path()
     private val srcRect = Rect()
     private val dstRect = RectF()
 
-    // Regiones clicables (copia inmutable por frame para lectura segura desde UI thread)
+    // Regiones clicables
     @Volatile private var cameoRectsSnapshot: List<Pair<RectF, Any>> = emptyList()
     @Volatile private var tabRectsSnapshot: List<RectF> = emptyList()
     private val radarRect = RectF()
     private val pauseBtnRect = RectF()
+    private val homeBtnRect = RectF()
     private val modeToggleBtnRect = RectF()
     private val selectAllBtnRect = RectF()
+    private val zoomInBtnRect = RectF()
+    private val zoomOutBtnRect = RectF()
+    private val confirmBuildRect = RectF()
+    private val cancelBuildRect = RectF()
+    private val stopUnitsRect = RectF()
+    private val deselectUnitsRect = RectF()
     private val pauseResumeRect = RectF()
     private val pauseRestartRect = RectF()
     private val pauseExitRect = RectF()
@@ -229,16 +263,29 @@ class GameView(
     }
 
     fun releaseAudio() {
+        uiHandler.removeCallbacksAndMessages(null)
         soundPool.release()
     }
 
-    private fun recalcLayout(w: Int) {
-        sidebarWidth = (w * 0.27f).coerceIn(dp(195f), dp(270f))
-        hudHeight = dp(42f)
+    private fun recalcLayout(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        isPortrait = h > w
+        hudHeight = dp(44f)
+        if (isPortrait) {
+            sidebarWidth = 0f
+            bottomBarHeight = dp(148f).coerceAtMost(h * 0.25f)
+            mapViewportW = w.toFloat()
+            mapViewportH = h - bottomBarHeight
+        } else {
+            bottomBarHeight = 0f
+            sidebarWidth = (w * 0.27f).coerceIn(dp(195f), dp(270f))
+            mapViewportW = w - sidebarWidth
+            mapViewportH = h.toFloat()
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        recalcLayout(width)
+        recalcLayout(width, height)
         if (terrainBitmap == null) {
             terrainBitmap = buildTexturedTerrainBitmap()
         }
@@ -247,7 +294,10 @@ class GameView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        recalcLayout(width)
+        // Mantener el punto central del mapa al girar el celular
+        val prevCenter = screenToWorld(mapViewportW * 0.5f, (hudHeight + mapViewportH) * 0.5f)
+        recalcLayout(width, height)
+        centerCameraOn(prevCenter.first, prevCenter.second)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -275,7 +325,6 @@ class GameView(
             val dt = ((frameStartNs - lastNs) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
             lastNs = frameStartNs
 
-            // Procesar todas las acciones táctiles pendientes sin bloquear UI thread
             while (true) {
                 val action = inputQueue.poll() ?: break
                 action()
@@ -284,9 +333,30 @@ class GameView(
             if (!isPaused) {
                 world.update(dt)
                 flushSounds()
+                val it = orderMarkers.iterator()
+                while (it.hasNext()) {
+                    val m = it.next()
+                    m.life -= dt
+                    if (m.life <= 0f) it.remove()
+                }
             }
+            // Inercia suave al soltar el arrastre del mapa
+            if (!isDragging && (abs(camVelX) > 0.4f || abs(camVelY) > 0.4f)) {
+                camX += camVelX
+                camY += camVelY
+                camVelX *= 0.86f
+                camVelY *= 0.86f
+            } else if (!isDragging) {
+                camVelX = 0f
+                camVelY = 0f
+            }
+            hasSelectedUnits = world.units.any { it.owner == "player" && it.selected && it.isAlive }
 
-            val canvas = holder.lockCanvas()
+            val canvas = try {
+                holder.lockHardwareCanvas()
+            } catch (_: Exception) {
+                holder.lockCanvas()
+            }
             if (canvas != null) {
                 try {
                     drawFrame(canvas)
@@ -295,7 +365,6 @@ class GameView(
                 }
             }
 
-            // Respiro breve si el frame fue muy rápido (~60 FPS)
             val elapsedMs = (System.nanoTime() - frameStartNs) / 1_000_000L
             if (elapsedMs < 14L) {
                 try {
@@ -307,8 +376,8 @@ class GameView(
 
     private fun centerCameraOn(gx: Float, gy: Float) {
         val (sx, sy) = worldToScreen(gx, gy)
-        camX += (width - sidebarWidth) * 0.5f - sx
-        camY += height * 0.5f - sy
+        camX += mapViewportW * 0.5f - sx
+        camY += (hudHeight + mapViewportH) * 0.5f - sy
     }
 
     private fun applyCenteredZoom(newZoom: Float, fx: Float, fy: Float) {
@@ -337,12 +406,13 @@ class GameView(
     private fun drawFrame(canvas: Canvas) {
         canvas.drawColor(Color.rgb(16, 20, 16))
 
-        val mapViewportW = width - sidebarWidth
+        // 1. Área del mapa isométrico
         canvas.save()
-        canvas.clipRect(0f, 0f, mapViewportW, height.toFloat())
+        canvas.clipRect(0f, hudHeight, mapViewportW, mapViewportH)
 
-        drawIsometricTerrain(canvas, mapViewportW)
+        drawIsometricTerrain(canvas)
         drawBuildingPlacementPreview(canvas)
+        drawOrderMarkers(canvas)
         drawEntitiesDepthSorted(canvas)
         drawProjectilesAndExplosions(canvas)
 
@@ -351,34 +421,126 @@ class GameView(
             canvas.drawRect(selectionBox, selectPaint)
         }
 
-        drawZoomButtons(canvas)
-        drawHudBanner(canvas, mapViewportW)
+        drawMapFloatingControls(canvas)
+
+        // Mini-radar flotante arriba a la derecha cuando estamos en modo Vertical
+        if (isPortrait) {
+            val rSize = dp(92f)
+            val rLeft = mapViewportW - rSize - dp(8f)
+            val rTop = hudHeight + dp(8f)
+            drawRadarAt(canvas, rLeft, rTop, rSize)
+        }
+
         canvas.restore()
 
-        drawSidebar(canvas, mapViewportW)
+        // 2. Barra superior (HUD)
+        drawHudBanner(canvas)
 
-        // Overlay de Pausa
+        // 3. Panel de construcción: Inferior en Vertical / Lateral Derecho en Horizontal
+        if (isPortrait) {
+            drawBottomCommandBar(canvas)
+        } else {
+            drawRightSidebar(canvas)
+        }
+
+        // 4. Overlay de Pausa o Victoria/Derrota
         if (isPaused) {
             drawPauseOverlay(canvas)
         } else {
-            // Mensaje de Victoria / Derrota
             world.matchResult?.let { res ->
-                canvas.drawRect(0f, 0f, mapViewportW, height.toFloat(), uiOverlayPaint)
+                canvas.drawRect(0f, hudHeight, mapViewportW, mapViewportH, uiOverlayPaint)
                 resultBigPaint.color = if (res == "VICTORY") Color.rgb(90, 255, 110) else Color.rgb(255, 80, 80)
                 canvas.drawText(
                     if (res == "VICTORY") "¡MISIÓN CUMPLIDA!" else "MISIÓN FALLIDA",
                     mapViewportW / 2f,
-                    height / 2f,
+                    (hudHeight + mapViewportH) / 2f,
                     resultBigPaint
                 )
             }
         }
     }
 
+    private fun drawOrderMarkers(canvas: Canvas) {
+        for (m in orderMarkers) {
+            val (mx, my) = worldToScreen(m.gx, m.gy)
+            val t = (m.life / m.maxLife).coerceIn(0f, 1f)
+            val r = (10f + 22f * t) * zoom
+            if (m.isAttack) {
+                attackMarkerPaint.alpha = (t * 255).toInt()
+                canvas.drawCircle(mx, my, r, attackMarkerPaint)
+                canvas.drawLine(mx - r, my, mx + r, my, attackMarkerPaint)
+                canvas.drawLine(mx, my - r, mx, my + r, attackMarkerPaint)
+            } else {
+                selectPaint.alpha = (t * 255).toInt()
+                canvas.drawOval(mx - r, my - r * 0.55f, mx + r, my + r * 0.55f, selectPaint)
+                selectPaint.alpha = 255
+            }
+        }
+    }
+
+    private fun drawMapFloatingControls(canvas: Canvas) {
+        val pad = dp(8f)
+        val btnSize = dp(38f)
+        val bottom = mapViewportH - pad
+
+        // Botones de Zoom - / + (esquina inferior izquierda del mapa)
+        zoomOutBtnRect.set(pad, bottom - btnSize, pad + btnSize, bottom)
+        zoomInBtnRect.set(pad + btnSize + dp(6f), bottom - btnSize, pad + btnSize * 2f + dp(6f), bottom)
+
+        canvas.drawRect(zoomOutBtnRect, uiBgPaint)
+        canvas.drawRect(zoomOutBtnRect, uiBorderPaint)
+        canvas.drawText("−", zoomOutBtnRect.centerX(), zoomOutBtnRect.centerY() + dp(6.5f), pauseTitlePaint)
+
+        canvas.drawRect(zoomInBtnRect, uiBgPaint)
+        canvas.drawRect(zoomInBtnRect, uiBorderPaint)
+        canvas.drawText("+", zoomInBtnRect.centerX(), zoomInBtnRect.centerY() + dp(6.5f), pauseTitlePaint)
+
+        // Si estamos colocando un edificio -> Botones grandes ✓ CONSTRUIR y ✕ CANCELAR
+        val bDef = pendingBuilding
+        if (bDef != null) {
+            val canPlace = previewGx >= 0 && world.canPlaceBuilding(bDef, previewGx, previewGy) && world.playerCredits >= bDef.cost
+            val actW = dp(104f)
+            val actH = dp(38f)
+            cancelBuildRect.set(mapViewportW - pad - actW, bottom - actH, mapViewportW - pad, bottom)
+            confirmBuildRect.set(cancelBuildRect.left - dp(8f) - actW, bottom - actH, cancelBuildRect.left - dp(8f), bottom)
+
+            canvas.drawRect(confirmBuildRect, if (canPlace) uiModeSelectPaint else uiTabPaint)
+            canvas.drawRect(confirmBuildRect, uiBorderPaint)
+            canvas.drawText("✓ CONSTRUIR", confirmBuildRect.centerX(), confirmBuildRect.centerY() + dp(4f), btnWhiteCenterPaint)
+
+            canvas.drawRect(cancelBuildRect, uiDangerBtnPaint)
+            canvas.drawRect(cancelBuildRect, uiBorderPaint)
+            canvas.drawText("✕ CANCELAR", cancelBuildRect.centerX(), cancelBuildRect.centerY() + dp(4f), btnWhiteCenterPaint)
+            stopUnitsRect.setEmpty()
+            deselectUnitsRect.setEmpty()
+        } else if (hasSelectedUnits) {
+            // Barra contextual rápida cuando hay tropas seleccionadas
+            confirmBuildRect.setEmpty()
+            cancelBuildRect.setEmpty()
+            val actW = dp(82f)
+            val actH = dp(36f)
+            deselectUnitsRect.set(mapViewportW - pad - actW, bottom - actH, mapViewportW - pad, bottom)
+            stopUnitsRect.set(deselectUnitsRect.left - dp(6f) - actW, bottom - actH, deselectUnitsRect.left - dp(6f), bottom)
+
+            canvas.drawRect(stopUnitsRect, uiPauseBtnPaint)
+            canvas.drawRect(stopUnitsRect, uiBorderPaint)
+            canvas.drawText("PARAR", stopUnitsRect.centerX(), stopUnitsRect.centerY() + dp(4f), btnWhiteCenterPaint)
+
+            canvas.drawRect(deselectUnitsRect, uiDangerBtnPaint)
+            canvas.drawRect(deselectUnitsRect, uiBorderPaint)
+            canvas.drawText("✕ LIMPIAR", deselectUnitsRect.centerX(), deselectUnitsRect.centerY() + dp(4f), btnWhiteCenterPaint)
+        } else {
+            confirmBuildRect.setEmpty()
+            cancelBuildRect.setEmpty()
+            stopUnitsRect.setEmpty()
+            deselectUnitsRect.setEmpty()
+        }
+    }
+
     private fun drawPauseOverlay(canvas: Canvas) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), uiOverlayPaint)
 
-        val panelW = dp(260f)
+        val panelW = dp(255f)
         val panelH = dp(225f)
         val left = (width - panelW) / 2f
         val top = (height - panelH) / 2f
@@ -397,8 +559,9 @@ class GameView(
 
         pauseRestartRect.set(bx, top + dp(110f), bx + btnW, top + dp(110f) + btnH)
         canvas.drawRect(pauseRestartRect, uiTabActivePaint)
-        canvas.drawText("↻  REINICIAR", pauseRestartRect.centerX(), pauseRestartRect.centerY() + dp(5f), btnBlackCenterPaint.apply { textSize = dp(14f) })
-        btnBlackCenterPaint.textSize = dp(11.5f)
+        btnBlackCenterPaint.textSize = dp(13.5f)
+        canvas.drawText("↻  REINICIAR", pauseRestartRect.centerX(), pauseRestartRect.centerY() + dp(5f), btnBlackCenterPaint)
+        btnBlackCenterPaint.textSize = dp(11f)
 
         pauseExitRect.set(bx, top + dp(164f), bx + btnW, top + dp(164f) + btnH)
         canvas.drawRect(pauseExitRect, uiDangerBtnPaint)
@@ -416,7 +579,6 @@ class GameView(
         val halfTileH = tileH * 0.5f * terrainScale
         val ms = world.mapSize.toFloat()
 
-        // Ruido determinista rápido para terreno orgánico estilo Red Alert 2
         fun hash2(ix: Int, iy: Int): Float {
             var n = ix * 374761393 + iy * 668265263
             n = (n xor (n ushr 13)) * 1274126177
@@ -450,12 +612,10 @@ class GameView(
                     continue
                 }
 
-                // Capas de ruido suave + micro-textura pixel-art
                 val macro = smoothNoise(gx * 0.35f, gy * 0.35f)
                 val mid = smoothNoise(gx * 1.4f, gy * 1.4f)
                 val grain = hash2(px shr 1, py shr 1)
 
-                // Camino orgánico diagonal entre ambas bases
                 val diagDist = abs(gx - gy) + (mid - 0.5f) * 0.85f
                 val onRoad = diagDist < 1.35f && gx in 3.5f..(ms - 3.5f) && gy in 3.5f..(ms - 3.5f)
 
@@ -474,7 +634,6 @@ class GameView(
                     g = roadG + (grassG - roadG) * edgeBlend
                     b = roadB + (grassB - roadB) * edgeBlend
                 } else {
-                    // Mezcla orgánica de pasto verde oliva, pradera y parches de tierra seca
                     val dirtFactor = ((macro - 0.58f) * 2.4f).coerceIn(0f, 1f)
                     val grassR = 54f + mid * 24f + (grain - 0.5f) * 20f
                     val grassG = 86f + mid * 26f + (grain - 0.5f) * 24f
@@ -489,7 +648,6 @@ class GameView(
                     b = grassB + (dirtB - grassB) * dirtFactor
                 }
 
-                // Borde suave oscuro en las orillas del mapa
                 val edgeDist = min(min(gx, ms - gx), min(gy, ms - gy))
                 if (edgeDist < 1.0f) {
                     val shade = 0.65f + 0.35f * edgeDist
@@ -510,23 +668,7 @@ class GameView(
         return bmp
     }
 
-    private fun drawZoomButtons(canvas: Canvas) {
-        val pad = dp(10f)
-        val btnSize = dp(40f)
-        val bottom = height - pad
-        zoomOutBtnRect.set(pad, bottom - btnSize, pad + btnSize, bottom)
-        zoomInBtnRect.set(pad + btnSize + dp(8f), bottom - btnSize, pad + btnSize * 2f + dp(8f), bottom)
-
-        canvas.drawRect(zoomOutBtnRect, uiBgPaint)
-        canvas.drawRect(zoomOutBtnRect, uiBorderPaint)
-        canvas.drawText("−", zoomOutBtnRect.centerX(), zoomOutBtnRect.centerY() + dp(7f), pauseTitlePaint)
-
-        canvas.drawRect(zoomInBtnRect, uiBgPaint)
-        canvas.drawRect(zoomInBtnRect, uiBorderPaint)
-        canvas.drawText("+", zoomInBtnRect.centerX(), zoomInBtnRect.centerY() + dp(7f), pauseTitlePaint)
-    }
-
-    private fun drawIsometricTerrain(canvas: Canvas, viewportW: Float) {
+    private fun drawIsometricTerrain(canvas: Canvas) {
         val tbmp = terrainBitmap
         if (tbmp != null) {
             val left = camX - (terrainWorldW * 0.5f) * zoom
@@ -542,7 +684,7 @@ class GameView(
                 val ore = world.oreGrid[y][x]
                 if (ore > 0) {
                     val (cx, cy) = worldToScreen(x + 0.5f, y + 0.5f)
-                    if (cx + hw < 0 || cx - hw > viewportW || cy + hh < 0 || cy - hh > height) continue
+                    if (cx + hw < 0 || cx - hw > mapViewportW || cy + hh < hudHeight || cy - hh > mapViewportH) continue
                     drawOreCluster(canvas, cx, cy, ore, x * 31 + y * 17)
                 }
             }
@@ -744,70 +886,82 @@ class GameView(
         }
     }
 
-    private fun drawHudBanner(canvas: Canvas, viewportW: Float) {
-        canvas.drawRect(0f, 0f, viewportW, hudHeight, uiBgPaint)
-        canvas.drawLine(0f, hudHeight, viewportW, hudHeight, uiBorderPaint)
+    private fun drawHudBanner(canvas: Canvas) {
+        val barW = if (isPortrait) width.toFloat() else mapViewportW
+        canvas.drawRect(0f, 0f, barW, hudHeight, uiBgPaint)
+        canvas.drawLine(0f, hudHeight, barW, hudHeight, uiBorderPaint)
 
-        val pad = dp(5f)
+        val pad = dp(4f)
         val btnTop = pad
         val btnBot = hudHeight - pad
 
-        // Botón PAUSA (izquierda)
-        val pauseW = dp(82f)
-        pauseBtnRect.set(pad, btnTop, pad + pauseW, btnBot)
-        canvas.drawRect(pauseBtnRect, uiPauseBtnPaint)
-        canvas.drawRect(pauseBtnRect, uiBorderPaint)
-        canvas.drawText("⏸ PAUSA", pauseBtnRect.centerX(), pauseBtnRect.centerY() + dp(4f), btnWhiteCenterPaint)
+        if (isPortrait) {
+            // Vertical: [⏸] [🏠] | $ Créditos / Energía | [EJÉRCITO]
+            val sqW = dp(38f)
+            pauseBtnRect.set(pad, btnTop, pad + sqW, btnBot)
+            canvas.drawRect(pauseBtnRect, uiPauseBtnPaint)
+            canvas.drawRect(pauseBtnRect, uiBorderPaint)
+            canvas.drawText("⏸", pauseBtnRect.centerX(), pauseBtnRect.centerY() + dp(4f), btnWhiteCenterPaint)
 
-        // Botón SELEC. EJÉRCITO (derecha)
-        val selAllW = dp(116f)
-        selectAllBtnRect.set(viewportW - pad - selAllW, btnTop, viewportW - pad, btnBot)
-        canvas.drawRect(selectAllBtnRect, uiTabActivePaint)
-        canvas.drawText("EJÉRCITO", selectAllBtnRect.centerX(), selectAllBtnRect.centerY() + dp(4f), btnBlackCenterPaint)
+            homeBtnRect.set(pauseBtnRect.right + pad, btnTop, pauseBtnRect.right + pad + sqW, btnBot)
+            canvas.drawRect(homeBtnRect, uiTabPaint)
+            canvas.drawRect(homeBtnRect, uiBorderPaint)
+            canvas.drawText("🏠", homeBtnRect.centerX(), homeBtnRect.centerY() + dp(4f), btnWhiteCenterPaint)
 
-        // Botón MODO CÁMARA / SELECCIÓN
-        val modeW = dp(116f)
-        modeToggleBtnRect.set(selectAllBtnRect.left - pad - modeW, btnTop, selectAllBtnRect.left - pad, btnBot)
-        canvas.drawRect(modeToggleBtnRect, if (boxSelectMode) uiModeSelectPaint else uiTabPaint)
-        canvas.drawRect(modeToggleBtnRect, uiBorderPaint)
-        canvas.drawText(
-            if (boxSelectMode) "SELECCIÓN" else "CÁMARA",
-            modeToggleBtnRect.centerX(),
-            modeToggleBtnRect.centerY() + dp(4f),
-            btnWhiteCenterPaint
-        )
+            val selAllW = dp(78f)
+            selectAllBtnRect.set(barW - pad - selAllW, btnTop, barW - pad, btnBot)
+            canvas.drawRect(selectAllBtnRect, uiTabActivePaint)
+            canvas.drawText("EJÉRCITO", selectAllBtnRect.centerX(), selectAllBtnRect.centerY() + dp(4f), btnBlackCenterPaint)
+            modeToggleBtnRect.setEmpty()
 
-        // Mensaje de estado entre Pausa y los botones derechos
-        val msgLeft = pauseBtnRect.right + dp(10f)
-        if (modeToggleBtnRect.left - msgLeft > dp(60f)) {
-            canvas.save()
-            canvas.clipRect(msgLeft, 0f, modeToggleBtnRect.left - dp(6f), hudHeight)
-            val msg = if (pendingBuilding != null) {
-                "COLOCAR: ${pendingBuilding!!.name}"
-            } else {
-                world.statusMessage
+            // Créditos y Energía centrados en la barra superior
+            val centerX = (homeBtnRect.right + selectAllBtnRect.left) * 0.5f
+            val (pProd, pCons) = world.getPlayerPower()
+            canvas.drawText("$ ${world.playerCredits}", centerX, dp(19f), creditTextPaint)
+            powerTextPaint.color = if (pProd >= pCons) Color.rgb(80, 240, 100) else Color.rgb(255, 80, 80)
+            canvas.drawText("⚡ $pProd / $pCons", centerX, dp(34f), powerTextPaint)
+        } else {
+            // Horizontal: [⏸ PAUSA] [🏠]  Mensaje  [CÁMARA/SELEC] [EJÉRCITO]
+            val pauseW = dp(76f)
+            pauseBtnRect.set(pad, btnTop, pad + pauseW, btnBot)
+            canvas.drawRect(pauseBtnRect, uiPauseBtnPaint)
+            canvas.drawRect(pauseBtnRect, uiBorderPaint)
+            canvas.drawText("⏸ PAUSA", pauseBtnRect.centerX(), pauseBtnRect.centerY() + dp(4f), btnWhiteCenterPaint)
+
+            val homeW = dp(38f)
+            homeBtnRect.set(pauseBtnRect.right + pad, btnTop, pauseBtnRect.right + pad + homeW, btnBot)
+            canvas.drawRect(homeBtnRect, uiTabPaint)
+            canvas.drawRect(homeBtnRect, uiBorderPaint)
+            canvas.drawText("🏠", homeBtnRect.centerX(), homeBtnRect.centerY() + dp(4f), btnWhiteCenterPaint)
+
+            val selAllW = dp(96f)
+            selectAllBtnRect.set(barW - pad - selAllW, btnTop, barW - pad, btnBot)
+            canvas.drawRect(selectAllBtnRect, uiTabActivePaint)
+            canvas.drawText("EJÉRCITO", selectAllBtnRect.centerX(), selectAllBtnRect.centerY() + dp(4f), btnBlackCenterPaint)
+
+            val modeW = dp(96f)
+            modeToggleBtnRect.set(selectAllBtnRect.left - pad - modeW, btnTop, selectAllBtnRect.left - pad, btnBot)
+            canvas.drawRect(modeToggleBtnRect, if (boxSelectMode) uiModeSelectPaint else uiTabPaint)
+            canvas.drawRect(modeToggleBtnRect, uiBorderPaint)
+            canvas.drawText(
+                if (boxSelectMode) "SELECCIÓN" else "CÁMARA",
+                modeToggleBtnRect.centerX(),
+                modeToggleBtnRect.centerY() + dp(4f),
+                btnWhiteCenterPaint
+            )
+
+            val msgLeft = homeBtnRect.right + dp(8f)
+            if (modeToggleBtnRect.left - msgLeft > dp(50f)) {
+                canvas.save()
+                canvas.clipRect(msgLeft, 0f, modeToggleBtnRect.left - dp(6f), hudHeight)
+                val msg = if (pendingBuilding != null) "COLOCAR: ${pendingBuilding!!.name}" else world.statusMessage
+                canvas.drawText(msg, msgLeft, hudHeight * 0.64f, hudMsgPaint)
+                canvas.restore()
             }
-            canvas.drawText(msg, msgLeft, hudHeight * 0.64f, hudMsgPaint)
-            canvas.restore()
         }
     }
 
-    private fun drawSidebar(canvas: Canvas, leftX: Float) {
-        val rightX = width.toFloat()
-        canvas.drawRect(leftX, 0f, rightX, height.toFloat(), uiBgPaint)
-        canvas.drawLine(leftX, 0f, leftX, height.toFloat(), uiBorderPaint)
-
-        // 1. Créditos y Energía
-        val (pProd, pCons) = world.getPlayerPower()
-        canvas.drawText("$ ${world.playerCredits}", leftX + sidebarWidth / 2f, dp(22f), creditTextPaint)
-
-        powerTextPaint.color = if (pProd >= pCons) Color.rgb(80, 240, 100) else Color.rgb(255, 80, 80)
-        canvas.drawText("ENERGÍA: $pProd / $pCons", leftX + sidebarWidth / 2f, dp(38f), powerTextPaint)
-
-        // 2. Mini-radar interactivo más grande y cómodo
-        val radarSize = min(sidebarWidth - dp(20f), height * 0.28f)
-        val radarLeft = leftX + (sidebarWidth - radarSize) / 2f
-        val radarTop = dp(46f)
+    private fun drawRadarAt(canvas: Canvas, radarLeft: Float, radarTop: Float, radarSize: Float) {
         radarRect.set(radarLeft, radarTop, radarLeft + radarSize, radarTop + radarSize)
         canvas.drawRect(radarRect, hpBgPaint)
         canvas.drawRect(radarRect, uiBorderPaint)
@@ -842,12 +996,111 @@ class GameView(
             hpFillPaint.color = if (u.owner == "player") Color.CYAN else Color.RED
             canvas.drawCircle(radarLeft + u.x * scaleR, radarTop + u.y * scaleR, dp(1.8f), hpFillPaint)
         }
-        val (cgx, cgy) = screenToWorld(leftX * 0.5f, height * 0.5f)
+        val (cgx, cgy) = screenToWorld(mapViewportW * 0.5f, (hudHeight + mapViewportH) * 0.5f)
         val camRx = (radarLeft + cgx * scaleR).coerceIn(radarRect.left + dp(6f), radarRect.right - dp(6f))
         val camRy = (radarTop + cgy * scaleR).coerceIn(radarRect.top + dp(5f), radarRect.bottom - dp(5f))
         canvas.drawRect(camRx - dp(8f), camRy - dp(5f), camRx + dp(8f), camRy + dp(5f), previewStroke)
+    }
 
-        // 3. Pestañas grandes en dp (EDIF, DEF, INF, VEH)
+    private fun currentTabItems(): List<Any> = when (activeTab) {
+        0 -> catalog.buildingsFor(world.playerFaction).filter { it.role != "defense" && it.role != "hq" }
+        1 -> catalog.buildingsFor(world.playerFaction).filter { it.role == "defense" }
+        2 -> catalog.infantryFor(world.playerFaction)
+        else -> catalog.vehiclesFor(world.playerFaction)
+    }
+
+    private fun drawCameoCard(canvas: Canvas, r: RectF, item: Any) {
+        val cameoPath = when (item) {
+            is BuildingDef -> item.cameoPath
+            is com.ra2mobile.port.data.InfantryDef -> item.cameoPath
+            is com.ra2mobile.port.data.VehicleDef -> item.cameoPath
+            else -> ""
+        }
+        val cost = when (item) {
+            is BuildingDef -> item.cost
+            is com.ra2mobile.port.data.InfantryDef -> item.cost
+            is com.ra2mobile.port.data.VehicleDef -> item.cost
+            else -> 0
+        }
+
+        val bmp = catalog.getBitmap(cameoPath)
+        if (bmp != null) {
+            canvas.drawBitmap(bmp, null, r, bmpPaint)
+        } else {
+            canvas.drawRect(r, uiTabPaint)
+        }
+
+        canvas.drawRect(r, if (pendingBuilding != null && item == pendingBuilding) selectPaint else uiBorderPaint)
+
+        val badgeW = dp(40f)
+        val badgeH = dp(16f)
+        canvas.drawRect(r.right - badgeW, r.top, r.right, r.top + badgeH, hpBgPaint)
+        costTextPaint.color = if (world.playerCredits >= cost) Color.rgb(255, 230, 90) else Color.rgb(255, 90, 90)
+        canvas.drawText("$$cost", r.right - badgeW / 2f, r.top + dp(12f), costTextPaint)
+    }
+
+    /**
+     * Panel inferior ergonómico para modo VERTICAL (Portrait):
+     * 4 pestañas arriba + fila de cameos grandes abajo al alcance del pulgar.
+     */
+    private fun drawBottomCommandBar(canvas: Canvas) {
+        val topY = mapViewportH
+        val w = width.toFloat()
+        canvas.drawRect(0f, topY, w, height.toFloat(), uiBgPaint)
+        canvas.drawLine(0f, topY, w, topY, uiBorderPaint)
+
+        val pad = dp(8f)
+        val tabH = dp(34f)
+        val labels = listOf("EDIF", "DEF", "INF", "VEH")
+        val tabW = (w - pad * 2f) / labels.size
+        val newTabRects = ArrayList<RectF>(labels.size)
+        for (i in labels.indices) {
+            val r = RectF(pad + i * tabW, topY + dp(6f), pad + (i + 1) * tabW - dp(4f), topY + dp(6f) + tabH)
+            newTabRects.add(r)
+            canvas.drawRect(r, if (activeTab == i) uiTabActivePaint else uiTabPaint)
+            canvas.drawText(labels[i], r.centerX(), r.centerY() + dp(4f), if (activeTab == i) btnBlackCenterPaint else btnWhiteCenterPaint)
+        }
+        tabRectsSnapshot = newTabRects
+
+        // Fila horizontal de cameos grandes (hasta 4 visibles cómodos)
+        val items = currentTabItems()
+        val rowTop = topY + dp(6f) + tabH + dp(8f)
+        val rowH = (height - rowTop - dp(8f)).coerceAtLeast(dp(58f))
+        val cols = max(4, items.size)
+        val gap = dp(6f)
+        val cellW = ((w - pad * 2f - gap * (cols - 1)) / cols).coerceAtMost(rowH * 1.28f)
+        val totalW = items.size * cellW + max(0, items.size - 1) * gap
+        val startX = (w - totalW) * 0.5f
+
+        val newCameoRects = ArrayList<Pair<RectF, Any>>(items.size)
+        for ((idx, item) in items.withIndex()) {
+            val x0 = startX + idx * (cellW + gap)
+            val r = RectF(x0, rowTop, x0 + cellW, rowTop + rowH)
+            newCameoRects.add(r to item)
+            drawCameoCard(canvas, r, item)
+        }
+        cameoRectsSnapshot = newCameoRects
+    }
+
+    /**
+     * Panel lateral derecho clásico para modo HORIZONTAL (Landscape).
+     */
+    private fun drawRightSidebar(canvas: Canvas) {
+        val leftX = mapViewportW
+        val rightX = width.toFloat()
+        canvas.drawRect(leftX, 0f, rightX, height.toFloat(), uiBgPaint)
+        canvas.drawLine(leftX, 0f, leftX, height.toFloat(), uiBorderPaint)
+
+        val (pProd, pCons) = world.getPlayerPower()
+        canvas.drawText("$ ${world.playerCredits}", leftX + sidebarWidth / 2f, dp(22f), creditTextPaint)
+        powerTextPaint.color = if (pProd >= pCons) Color.rgb(80, 240, 100) else Color.rgb(255, 80, 80)
+        canvas.drawText("ENERGÍA: $pProd / $pCons", leftX + sidebarWidth / 2f, dp(38f), powerTextPaint)
+
+        val radarSize = min(sidebarWidth - dp(20f), height * 0.28f)
+        val radarLeft = leftX + (sidebarWidth - radarSize) / 2f
+        val radarTop = dp(46f)
+        drawRadarAt(canvas, radarLeft, radarTop, radarSize)
+
         val tabsTop = radarTop + radarSize + dp(8f)
         val tabH = dp(34f)
         val labels = listOf("EDIF", "DEF", "INF", "VEH")
@@ -858,23 +1111,11 @@ class GameView(
             val r = RectF(leftX + sidePad + i * tabW, tabsTop, leftX + sidePad + (i + 1) * tabW - dp(2f), tabsTop + tabH)
             newTabRects.add(r)
             canvas.drawRect(r, if (activeTab == i) uiTabActivePaint else uiTabPaint)
-            canvas.drawText(
-                labels[i],
-                r.centerX(),
-                r.centerY() + dp(4f),
-                if (activeTab == i) btnBlackCenterPaint else btnWhiteCenterPaint
-            )
+            canvas.drawText(labels[i], r.centerX(), r.centerY() + dp(4f), if (activeTab == i) btnBlackCenterPaint else btnWhiteCenterPaint)
         }
         tabRectsSnapshot = newTabRects
 
-        // 4. Cuadrícula de Cameos grandes en 2 columnas
-        val items: List<Any> = when (activeTab) {
-            0 -> catalog.buildingsFor(world.playerFaction).filter { it.role != "defense" && it.role != "hq" }
-            1 -> catalog.buildingsFor(world.playerFaction).filter { it.role == "defense" }
-            2 -> catalog.infantryFor(world.playerFaction)
-            else -> catalog.vehiclesFor(world.playerFaction)
-        }
-
+        val items = currentTabItems()
         val gridTop = tabsTop + tabH + dp(8f)
         val cols = 2
         val gap = dp(6f)
@@ -890,35 +1131,7 @@ class GameView(
             val r = RectF(x0, y0, x0 + cellW, y0 + cellH)
             if (r.bottom > height - dp(4f)) break
             newCameoRects.add(r to item)
-
-            val cameoPath = when (item) {
-                is BuildingDef -> item.cameoPath
-                is com.ra2mobile.port.data.InfantryDef -> item.cameoPath
-                is com.ra2mobile.port.data.VehicleDef -> item.cameoPath
-                else -> ""
-            }
-            val cost = when (item) {
-                is BuildingDef -> item.cost
-                is com.ra2mobile.port.data.InfantryDef -> item.cost
-                is com.ra2mobile.port.data.VehicleDef -> item.cost
-                else -> 0
-            }
-
-            val bmp = catalog.getBitmap(cameoPath)
-            if (bmp != null) {
-                canvas.drawBitmap(bmp, null, r, bmpPaint)
-            } else {
-                canvas.drawRect(r, uiTabPaint)
-            }
-
-            canvas.drawRect(r, if (pendingBuilding != null && item == pendingBuilding) selectPaint else uiBorderPaint)
-
-            // Pastilla de costo en esquina superior derecha
-            val badgeW = dp(42f)
-            val badgeH = dp(16f)
-            canvas.drawRect(r.right - badgeW, r.top, r.right, r.top + badgeH, hpBgPaint)
-            costTextPaint.color = if (world.playerCredits >= cost) Color.rgb(255, 230, 90) else Color.rgb(255, 90, 90)
-            canvas.drawText("$$cost", r.right - badgeW / 2f, r.top + dp(12f), costTextPaint)
+            drawCameoCard(canvas, r, item)
         }
         cameoRectsSnapshot = newCameoRects
     }
@@ -929,11 +1142,13 @@ class GameView(
         centerCameraOn(normX * world.mapSize, normY * world.mapSize)
     }
 
+    private fun isInsideCommandPanel(x: Float, y: Float): Boolean =
+        if (isPortrait) y >= mapViewportH else x >= mapViewportW
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x
         val y = event.y
 
-        // Si está en pausa, solo responder a los 3 botones del menú de pausa (respuesta inmediata)
         if (isPaused) {
             if (event.actionMasked == MotionEvent.ACTION_UP) {
                 when {
@@ -941,6 +1156,7 @@ class GameView(
                     pauseRestartRect.contains(x, y) -> {
                         inputQueue.add {
                             world = GameWorld(catalog, playerFaction)
+                            orderMarkers.clear()
                             pendingBuilding = null
                             previewGx = -1
                             previewGy = -1
@@ -960,16 +1176,17 @@ class GameView(
         scaleDetector.onTouchEvent(event)
         if (isScaling) return true
 
-        val mapViewportW = width - sidebarWidth
-
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = x
                 downY = y
                 lastTouchX = x
                 lastTouchY = y
+                camVelX = 0f
+                camVelY = 0f
                 isDragging = false
                 isBoxSelecting = false
+                longPressActive = false
                 isDraggingRadar = radarRect.contains(x, y)
 
                 if (isDraggingRadar) {
@@ -977,7 +1194,17 @@ class GameView(
                     return true
                 }
 
-                if (pendingBuilding != null && x < mapViewportW && y > hudHeight) {
+                // Programar long-press (~260ms) para abrir recuadro de selección en el mapa
+                if (!isInsideCommandPanel(x, y) && y > hudHeight && pendingBuilding == null) {
+                    uiHandler.removeCallbacks(longPressRunnable)
+                    uiHandler.postDelayed(longPressRunnable, 260L)
+                }
+
+                // Si estamos colocando edificio y toca el mapa (fuera de botones de confirmar/cancelar)
+                if (pendingBuilding != null && !isInsideCommandPanel(x, y) && y > hudHeight &&
+                    !confirmBuildRect.contains(x, y) && !cancelBuildRect.contains(x, y) &&
+                    !zoomInBtnRect.contains(x, y) && !zoomOutBtnRect.contains(x, y)
+                ) {
                     val (gx, gy) = screenToWorld(x, y)
                     previewGx = gx.toInt()
                     previewGy = gy.toInt()
@@ -989,35 +1216,44 @@ class GameView(
                     jumpCameraFromRadar(x, y)
                     return true
                 }
-                if (x < mapViewportW) {
+                if (!isInsideCommandPanel(x, y)) {
                     val dx = x - lastTouchX
                     val dy = y - lastTouchY
                     if (!isDragging && hypot((x - downX).toDouble(), (y - downY).toDouble()) > dragThresholdPx) {
                         isDragging = true
+                        if (!longPressActive) {
+                            uiHandler.removeCallbacks(longPressRunnable)
+                        }
                     }
-                    if (pendingBuilding != null && y > hudHeight) {
+                    if (longPressActive || (boxSelectMode && isDragging && downY > hudHeight)) {
+                        isBoxSelecting = true
+                        selectionBox.set(min(downX, x), min(downY, y), max(downX, x), max(downY, y))
+                    } else if (pendingBuilding != null && y > hudHeight) {
                         val (gx, gy) = screenToWorld(x, y)
                         previewGx = gx.toInt()
                         previewGy = gy.toInt()
-                    } else if (boxSelectMode && isDragging && downY > hudHeight) {
-                        isBoxSelecting = true
-                        selectionBox.set(min(downX, x), min(downY, y), max(downX, x), max(downY, y))
                     } else if (isDragging) {
-                        camX += dx
-                        camY += dy
+                        val moveX = dx * 1.35f
+                        val moveY = dy * 1.35f
+                        camX += moveX
+                        camY += moveY
+                        camVelX = moveX
+                        camVelY = moveY
                     }
                     lastTouchX = x
                     lastTouchY = y
                 }
             }
 
-            MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                uiHandler.removeCallbacks(longPressRunnable)
                 if (isDraggingRadar) {
                     isDraggingRadar = false
                     return true
                 }
                 if (isBoxSelecting) {
                     isBoxSelecting = false
+                    longPressActive = false
                     val boxCopy = RectF(selectionBox)
                     inputQueue.add {
                         var selectedCount = 0
@@ -1034,86 +1270,34 @@ class GameView(
                     }
                     return true
                 }
-                if (pendingBuilding != null && x < mapViewportW && y > hudHeight) {
-                    val bDef = pendingBuilding!!
-                    val (gx, gy) = screenToWorld(x, y)
-                    val gxInt = gx.toInt()
-                    val gyInt = gy.toInt()
-                    inputQueue.add {
-                        val placed = world.buildPlayerBuilding(bDef, gxInt, gyInt)
-                        if (placed) {
-                            pendingBuilding = null
-                            previewGx = -1
-                            previewGy = -1
-                        }
-                    }
-                    return true
-                }
-                if (!isDragging) {
-                    // Respuesta inmediata para botones de UI; acciones del mundo van a inputQueue sin bloqueo
-                    handleTapFast(x, y, mapViewportW)
+                longPressActive = false
+                if (!isDragging && event.actionMasked == MotionEvent.ACTION_UP) {
+                    handleTapFast(x, y)
                 }
             }
         }
         return true
     }
 
-    private fun handleTapFast(x: Float, y: Float, mapViewportW: Float) {
-        // 1. Botón PAUSA (instantáneo)
+    private fun handleTapFast(x: Float, y: Float) {
+        // 1. Barra superior: PAUSA, BASE, MODO, EJÉRCITO
         if (pauseBtnRect.contains(x, y)) {
             isPaused = true
             return
         }
-
-        // 1b. Botones rápidos de Zoom + / -
-        if (zoomInBtnRect.contains(x, y)) {
-            applyCenteredZoom((zoom * 1.25f).coerceIn(0.60f, 3.20f), mapViewportW * 0.5f, height * 0.5f)
-            return
-        }
-        if (zoomOutBtnRect.contains(x, y)) {
-            applyCenteredZoom((zoom / 1.25f).coerceIn(0.60f, 3.20f), mapViewportW * 0.5f, height * 0.5f)
-            return
-        }
-
-        // 2. Barra lateral derecha
-        if (x >= mapViewportW) {
-            pendingBuilding = null
-            previewGx = -1
-            previewGy = -1
-            for ((idx, r) in tabRectsSnapshot.withIndex()) {
-                if (r.contains(x, y)) {
-                    activeTab = idx
-                    return
-                }
-            }
-            for ((r, item) in cameoRectsSnapshot) {
-                if (r.contains(x, y)) {
-                    when (item) {
-                        is BuildingDef -> {
-                            pendingBuilding = item
-                            val (cgx, cgy) = screenToWorld(mapViewportW * 0.5f, height * 0.5f)
-                            previewGx = cgx.toInt()
-                            previewGy = cgy.toInt()
-                            inputQueue.add { world.statusMessage = "Coloca en verde: ${item.name}" }
-                        }
-                        is com.ra2mobile.port.data.InfantryDef -> inputQueue.add { world.trainPlayerInfantry(item) }
-                        is com.ra2mobile.port.data.VehicleDef -> inputQueue.add { world.trainPlayerVehicle(item) }
-                    }
-                    return
-                }
+        if (homeBtnRect.contains(x, y)) {
+            inputQueue.add {
+                val hq = world.buildings.firstOrNull { it.owner == "player" && it.isAlive }
+                if (hq != null) centerCameraOn(hq.centerX, hq.centerY) else centerCameraOn(5.5f, 5.5f)
             }
             return
         }
-
-        // 3. Botón alternar MODO CÁMARA / SELECCIÓN
-        if (modeToggleBtnRect.contains(x, y)) {
+        if (!modeToggleBtnRect.isEmpty && modeToggleBtnRect.contains(x, y)) {
             boxSelectMode = !boxSelectMode
-            val msg = if (boxSelectMode) "Modo SELECCIÓN: arrastra para elegir grupo." else "Modo CÁMARA: arrastra para mover mapa."
+            val msg = if (boxSelectMode) "Modo SELECCIÓN activo." else "Modo CÁMARA (mantén presionado para recuadro)."
             inputQueue.add { world.statusMessage = msg }
             return
         }
-
-        // 4. Botón EJÉRCITO
         if (selectAllBtnRect.contains(x, y)) {
             inputQueue.add {
                 var count = 0
@@ -1127,11 +1311,97 @@ class GameView(
             return
         }
 
-        // 5. Toque en el mapa isométrico
+        // 2. Botones flotantes del mapa: Zoom, Confirmar/Cancelar edificio, Parar/Deseleccionar
+        if (zoomInBtnRect.contains(x, y)) {
+            applyCenteredZoom((zoom * 1.25f).coerceIn(0.60f, 3.20f), mapViewportW * 0.5f, (hudHeight + mapViewportH) * 0.5f)
+            return
+        }
+        if (zoomOutBtnRect.contains(x, y)) {
+            applyCenteredZoom((zoom / 1.25f).coerceIn(0.60f, 3.20f), mapViewportW * 0.5f, (hudHeight + mapViewportH) * 0.5f)
+            return
+        }
+        if (pendingBuilding != null && confirmBuildRect.contains(x, y)) {
+            val bDef = pendingBuilding!!
+            val gxInt = previewGx
+            val gyInt = previewGy
+            inputQueue.add {
+                if (gxInt >= 0 && world.buildPlayerBuilding(bDef, gxInt, gyInt)) {
+                    pendingBuilding = null
+                    previewGx = -1
+                    previewGy = -1
+                }
+            }
+            return
+        }
+        if (pendingBuilding != null && cancelBuildRect.contains(x, y)) {
+            pendingBuilding = null
+            previewGx = -1
+            previewGy = -1
+            inputQueue.add { world.statusMessage = "Construcción cancelada." }
+            return
+        }
+        if (hasSelectedUnits && stopUnitsRect.contains(x, y)) {
+            inputQueue.add {
+                for (u in world.units) {
+                    if (u.owner == "player" && u.selected) {
+                        u.hasMoveOrder = false
+                        u.attackTargetUnitId = null
+                        u.attackTargetBuildingId = null
+                    }
+                }
+                world.statusMessage = "Unidades detenidas."
+            }
+            return
+        }
+        if (hasSelectedUnits && deselectUnitsRect.contains(x, y)) {
+            inputQueue.add {
+                for (u in world.units) u.selected = false
+                world.statusMessage = "Selección limpiada."
+            }
+            return
+        }
+
+        // 3. Panel de comandos (Inferior en vertical / Lateral derecho en horizontal)
+        if (isInsideCommandPanel(x, y)) {
+            for ((idx, r) in tabRectsSnapshot.withIndex()) {
+                if (r.contains(x, y)) {
+                    activeTab = idx
+                    return
+                }
+            }
+            for ((r, item) in cameoRectsSnapshot) {
+                if (r.contains(x, y)) {
+                    when (item) {
+                        is BuildingDef -> {
+                            pendingBuilding = item
+                            val (cgx, cgy) = screenToWorld(mapViewportW * 0.5f, (hudHeight + mapViewportH) * 0.5f)
+                            previewGx = cgx.toInt()
+                            previewGy = cgy.toInt()
+                            inputQueue.add { world.statusMessage = "Ajusta en el mapa y toca ✓ CONSTRUIR" }
+                        }
+                        is com.ra2mobile.port.data.InfantryDef -> inputQueue.add { world.trainPlayerInfantry(item) }
+                        is com.ra2mobile.port.data.VehicleDef -> inputQueue.add { world.trainPlayerVehicle(item) }
+                    }
+                    return
+                }
+            }
+            return
+        }
+
+        // Si hay un edificio pendiente de construir, tocar el mapa solo mueve su vista previa (confirmas con ✓)
+        if (pendingBuilding != null && y > hudHeight) {
+            val (gx, gy) = screenToWorld(x, y)
+            previewGx = gx.toInt()
+            previewGy = gy.toInt()
+            return
+        }
+
+        // 4. Toque normal o doble toque en el mapa isométrico
         val (gx, gy) = screenToWorld(x, y)
+        val nowMs = System.currentTimeMillis()
         inputQueue.add {
             val tappedEnemyUnit = world.units.firstOrNull {
-                it.owner != "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.4
+                it.owner != "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.5
             }
             val tappedEnemyBuilding = world.buildings.firstOrNull {
                 it.owner != "player" && it.isAlive &&
@@ -1146,16 +1416,42 @@ class GameView(
                     u.attackTargetBuildingId = tappedEnemyBuilding?.uid
                     u.hasMoveOrder = false
                 }
+                val tx = tappedEnemyUnit?.x ?: tappedEnemyBuilding!!.centerX
+                val ty = tappedEnemyUnit?.y ?: tappedEnemyBuilding!!.centerY
+                orderMarkers.add(OrderMarker(tx, ty, isAttack = true))
                 world.statusMessage = "¡Atacando objetivo!"
                 return@add
             }
 
             val tappedOwn = world.units.firstOrNull {
-                it.owner == "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.4
+                it.owner == "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.5
             }
             if (tappedOwn != null) {
-                for (u in world.units) u.selected = (u.uid == tappedOwn.uid)
-                world.statusMessage = "Unidad seleccionada."
+                val isDoubleTap = (tappedOwn.uid == lastTapUnitId && nowMs - lastTapTimeMs < 380L)
+                lastTapUnitId = tappedOwn.uid
+                lastTapTimeMs = nowMs
+
+                if (isDoubleTap) {
+                    // Doble toque: seleccionar todas las unidades del mismo tipo visibles en pantalla
+                    val targetTypeId = if (tappedOwn.isVehicle) tappedOwn.vehicleDef?.id else tappedOwn.infantryDef?.id
+                    var cnt = 0
+                    for (u in world.units) {
+                        val sameType = u.owner == "player" && u.isAlive &&
+                            (if (u.isVehicle) u.vehicleDef?.id else u.infantryDef?.id) == targetTypeId
+                        if (sameType) {
+                            val (ux, uy) = worldToScreen(u.x, u.y)
+                            val visible = ux in 0f..mapViewportW && uy in hudHeight..mapViewportH
+                            u.selected = visible
+                            if (visible) cnt++
+                        } else {
+                            u.selected = false
+                        }
+                    }
+                    world.statusMessage = "Doble toque: $cnt unidades del mismo tipo."
+                } else {
+                    for (u in world.units) u.selected = (u.uid == tappedOwn.uid)
+                    world.statusMessage = "Unidad seleccionada (doble toque = todas iguales)."
+                }
                 return@add
             }
 
@@ -1170,6 +1466,7 @@ class GameView(
                     u.attackTargetUnitId = null
                     u.attackTargetBuildingId = null
                 }
+                orderMarkers.add(OrderMarker(gx, gy, isAttack = false))
                 world.statusMessage = "Moviendo ${selectedUnits.size} unidad(es)."
             }
         }
