@@ -33,6 +33,11 @@ class GameActivity : Activity() {
         gameView.pauseLoop()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        gameView.releaseAudio()
+    }
+
     @Suppress("DEPRECATION")
     private fun hideSystemUi() {
         window.decorView.systemUiVisibility = (

@@ -8,6 +8,8 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.SoundPool
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
@@ -21,7 +23,8 @@ import kotlin.math.min
 
 /**
  * Motor gráfico isométrico en tiempo real (SurfaceView a 60 FPS) + Barra Lateral (Sidebar)
- * estilo Red Alert 2 con cameos reales extraídos de Mental Omega.
+ * estilo Red Alert 2 con cameos reales, explosiones .SHP animadas, audio SoundPool,
+ * mini-radar interactivo, vista previa de construcción y recuadro de selección táctil.
  */
 class GameView(
     context: Context,
@@ -36,6 +39,11 @@ class GameView(
     private var running = false
     private var renderThread: Thread? = null
 
+    // Audio de combate real (SoundPool)
+    private val soundPool: SoundPool
+    private val soundIds = HashMap<String, Int>()
+    private val lastSoundMs = HashMap<String, Long>()
+
     // Cámara isométrica (en píxeles de pantalla)
     private var camX = 0f
     private var camY = 120f
@@ -49,6 +57,14 @@ class GameView(
     private var sidebarWidth = 310f
     private var activeTab = 0 // 0=EDIF, 1=DEF, 2=INF, 3=VEH
     private var pendingBuilding: BuildingDef? = null
+    private var previewGx: Int = -1
+    private var previewGy: Int = -1
+
+    // Modos táctiles: false = arrastrar mueve cámara, true = arrastrar hace recuadro de selección
+    private var boxSelectMode = false
+    private var isBoxSelecting = false
+    private val selectionBox = RectF()
+    private var isDraggingRadar = false
 
     // Controles táctiles
     private var lastTouchX = 0f
@@ -77,24 +93,41 @@ class GameView(
         }
     )
 
-    // Pinceles reutilizables (cero asignaciones por frame)
-    private val grassPaint0 = Paint().apply { color = Color.rgb(66, 98, 52); style = Paint.Style.FILL }
-    private val grassPaint1 = Paint().apply { color = Color.rgb(88, 92, 58); style = Paint.Style.FILL }
+    // Pinceles reutilizables
+    private val grassPaint0 = Paint().apply { color = Color.rgb(64, 96, 50); style = Paint.Style.FILL }
+    private val grassPaint1 = Paint().apply { color = Color.rgb(86, 90, 56); style = Paint.Style.FILL }
     private val grassPaint2 = Paint().apply { color = Color.rgb(54, 84, 44); style = Paint.Style.FILL }
-    private val gridStroke = Paint().apply { color = Color.argb(40, 0, 0, 0); style = Paint.Style.STROKE; strokeWidth = 1f }
-    private val orePaint = Paint().apply { color = Color.rgb(225, 185, 45); style = Paint.Style.FILL }
-    private val oreStroke = Paint().apply { color = Color.rgb(255, 235, 120); style = Paint.Style.STROKE; strokeWidth = 2f }
+    private val roadPaint = Paint().apply { color = Color.rgb(104, 98, 84); style = Paint.Style.FILL }
+    private val subtleGrid = Paint().apply { color = Color.argb(16, 0, 0, 0); style = Paint.Style.STROKE; strokeWidth = 1f }
+
+    private val shadowPaint = Paint().apply { color = Color.argb(95, 10, 14, 10); style = Paint.Style.FILL }
+    private val oreBasePaint = Paint().apply { color = Color.rgb(175, 130, 24); style = Paint.Style.FILL }
+    private val oreMidPaint = Paint().apply { color = Color.rgb(232, 188, 44); style = Paint.Style.FILL }
+    private val oreSparkPaint = Paint().apply { color = Color.rgb(255, 242, 150); style = Paint.Style.FILL }
+    private val treeTrunkPaint = Paint().apply { color = Color.rgb(78, 52, 30); style = Paint.Style.FILL }
+    private val treeLeafPaint = Paint().apply { color = Color.rgb(34, 72, 34); style = Paint.Style.FILL }
+    private val treeHighlightPaint = Paint().apply { color = Color.rgb(54, 102, 46); style = Paint.Style.FILL }
+    private val rockPaint = Paint().apply { color = Color.rgb(112, 114, 118); style = Paint.Style.FILL }
+    private val rockLightPaint = Paint().apply { color = Color.rgb(148, 150, 154); style = Paint.Style.FILL }
+
     private val selectPaint = Paint().apply { color = Color.rgb(80, 255, 110); style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val selectFillPaint = Paint().apply { color = Color.argb(45, 80, 255, 110); style = Paint.Style.FILL }
+    private val previewValidFill = Paint().apply { color = Color.argb(95, 60, 235, 95); style = Paint.Style.FILL }
+    private val previewInvalidFill = Paint().apply { color = Color.argb(105, 245, 55, 55); style = Paint.Style.FILL }
+    private val previewStroke = Paint().apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2f }
+    private val ghostBmpPaint = Paint().apply { isFilterBitmap = true; alpha = 170 }
+
     private val hpBgPaint = Paint().apply { color = Color.argb(190, 15, 15, 15); style = Paint.Style.FILL }
     private val hpFillPaint = Paint().apply { style = Paint.Style.FILL }
     private val projPaint = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 4f; isAntiAlias = true }
     private val explPaint = Paint().apply { style = Paint.Style.FILL; isAntiAlias = true }
     private val bmpPaint = Paint().apply { isFilterBitmap = true }
 
-    private val uiBgPaint = Paint().apply { color = Color.rgb(24, 28, 36); style = Paint.Style.FILL }
+    private val uiBgPaint = Paint().apply { color = Color.rgb(22, 26, 34); style = Paint.Style.FILL }
     private val uiBorderPaint = Paint().apply { color = Color.rgb(95, 105, 125); style = Paint.Style.STROKE; strokeWidth = 2f }
     private val uiTabPaint = Paint().apply { color = Color.rgb(42, 48, 62); style = Paint.Style.FILL }
     private val uiTabActivePaint = Paint().apply { color = Color.rgb(185, 140, 25); style = Paint.Style.FILL }
+    private val uiModeSelectPaint = Paint().apply { color = Color.rgb(45, 165, 85); style = Paint.Style.FILL }
     private val textPaint = Paint().apply { color = Color.WHITE; textSize = 24f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
     private val smallTextPaint = Paint().apply { color = Color.rgb(255, 225, 100); textSize = 18f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
 
@@ -103,19 +136,59 @@ class GameView(
     private val dstRect = RectF()
     private val cameoRects = mutableListOf<Pair<RectF, Any>>()
     private val tabRects = mutableListOf<RectF>()
+    private var radarRect = RectF()
     private var selectAllBtnRect = RectF()
+    private var modeToggleBtnRect = RectF()
 
     init {
         holder.addCallback(this)
         isFocusable = true
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        soundPool = SoundPool.Builder().setMaxStreams(8).setAudioAttributes(attrs).build()
+        loadSfx(context, "gun", "ra2/audio/sfx_gun.wav")
+        loadSfx(context, "cannon", "ra2/audio/sfx_cannon.wav")
+        loadSfx(context, "laser", "ra2/audio/sfx_laser.wav")
+        loadSfx(context, "explode", "ra2/audio/sfx_explode.wav")
+        loadSfx(context, "place", "ra2/audio/sfx_place.wav")
+    }
+
+    private fun loadSfx(context: Context, key: String, assetPath: String) {
+        try {
+            context.assets.openFd(assetPath).use { afd ->
+                soundIds[key] = soundPool.load(afd, 1)
+            }
+        } catch (_: Exception) {
+            // Ignorar si falta algún audio
+        }
+    }
+
+    private fun flushSounds() {
+        if (world.pendingSounds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (key in world.pendingSounds) {
+            val sid = soundIds[key] ?: continue
+            val last = lastSoundMs[key] ?: 0L
+            val minGap = if (key == "gun") 110L else 140L
+            if (now - last >= minGap) {
+                lastSoundMs[key] = now
+                val vol = if (key == "explode" || key == "place") 0.85f else 0.55f
+                soundPool.play(sid, vol, vol, 1, 0, 1.0f)
+            }
+        }
+        world.pendingSounds.clear()
+    }
+
+    fun releaseAudio() {
+        soundPool.release()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         sidebarWidth = min(330f, width * 0.24f)
-        // Centrar cámara inicialmente en la base del jugador
-        val (sx, sy) = worldToScreen(5.5f, 5.5f)
-        camX += (width - sidebarWidth) * 0.5f - sx
-        camY += height * 0.5f - sy
+        centerCameraOn(5.5f, 5.5f)
         resumeLoop()
     }
 
@@ -150,6 +223,7 @@ class GameView(
 
             synchronized(worldLock) {
                 world.update(dt)
+                flushSounds()
 
                 val canvas = holder.lockCanvas()
                 if (canvas != null) {
@@ -163,7 +237,12 @@ class GameView(
         }
     }
 
-    // Conversión de coordenadas Mundo (gx, gy) <-> Pantalla isométrica (sx, sy)
+    private fun centerCameraOn(gx: Float, gy: Float) {
+        val (sx, sy) = worldToScreen(gx, gy)
+        camX += (width - sidebarWidth) * 0.5f - sx
+        camY += height * 0.5f - sy
+    }
+
     private fun worldToScreen(gx: Float, gy: Float): Pair<Float, Float> {
         val sx = (gx - gy) * (tileW * 0.5f) * zoom + camX
         val sy = (gx + gy) * (tileH * 0.5f) * zoom + camY
@@ -179,15 +258,23 @@ class GameView(
     }
 
     private fun drawFrame(canvas: Canvas) {
-        canvas.drawColor(Color.rgb(18, 22, 18))
+        canvas.drawColor(Color.rgb(16, 20, 16))
 
         val mapViewportW = width - sidebarWidth
         canvas.save()
         canvas.clipRect(0f, 0f, mapViewportW, height.toFloat())
 
         drawIsometricTerrain(canvas, mapViewportW)
+        drawBuildingPlacementPreview(canvas)
         drawEntitiesDepthSorted(canvas)
         drawProjectilesAndExplosions(canvas)
+
+        // Recuadro de selección verde al arrastrar en modo selección
+        if (isBoxSelecting) {
+            canvas.drawRect(selectionBox, selectFillPaint)
+            canvas.drawRect(selectionBox, selectPaint)
+        }
+
         drawHudBanner(canvas, mapViewportW)
 
         canvas.restore()
@@ -231,24 +318,99 @@ class GameView(
                 val p = when (world.terrainGrid[y][x]) {
                     1 -> grassPaint1
                     2 -> grassPaint2
+                    3 -> roadPaint
                     else -> grassPaint0
                 }
                 canvas.drawPath(diamondPath, p)
-                canvas.drawPath(diamondPath, gridStroke)
+                canvas.drawPath(diamondPath, subtleGrid)
 
-                // Mineral dorado (Ore)
-                if (world.oreGrid[y][x] > 0) {
-                    val r = (8f + (world.oreGrid[y][x] / 600f) * 10f) * zoom
-                    canvas.drawCircle(cx, cy, r, orePaint)
-                    canvas.drawCircle(cx, cy, r, oreStroke)
+                // Mineral dorado estilo cristales/rocas isométricas
+                val ore = world.oreGrid[y][x]
+                if (ore > 0) {
+                    drawOreCluster(canvas, cx, cy, ore, x * 31 + y * 17)
                 }
             }
         }
     }
 
+    private fun drawOreCluster(canvas: Canvas, cx: Float, cy: Float, ore: Int, seed: Int) {
+        val scale = (0.55f + (ore / 600f) * 0.45f) * zoom
+        // Sombra suave debajo del cúmulo
+        canvas.drawOval(cx - 20f * scale, cy - 7f * scale, cx + 20f * scale, cy + 10f * scale, shadowPaint)
+
+        // 4-5 cristales/pepitas doradas con faceta brillante
+        val offsets = arrayOf(
+            -11f to -2f, 9f to -3f, 0f to 4f, -6f to -8f, 6f to 2f
+        )
+        val count = if (ore > 350) 5 else 3
+        for (i in 0 until count) {
+            val (ox, oy) = offsets[(i + (seed and 3)) % offsets.size]
+            val px = cx + ox * scale
+            val py = cy + oy * scale
+            val rw = (6.5f + (i % 2) * 2.5f) * scale
+            val rh = (5.0f + (i % 3) * 1.8f) * scale
+
+            diamondPath.reset()
+            diamondPath.moveTo(px, py - rh)
+            diamondPath.lineTo(px + rw, py)
+            diamondPath.lineTo(px, py + rh * 0.7f)
+            diamondPath.lineTo(px - rw, py)
+            diamondPath.close()
+            canvas.drawPath(diamondPath, if (i % 2 == 0) oreMidPaint else oreBasePaint)
+
+            // Destello superior de mineral
+            canvas.drawRect(px - rw * 0.3f, py - rh * 0.5f, px + rw * 0.2f, py - rh * 0.1f, oreSparkPaint)
+        }
+    }
+
+    private fun drawBuildingPlacementPreview(canvas: Canvas) {
+        val bDef = pendingBuilding ?: return
+        if (previewGx < 0 || previewGy < 0) return
+
+        val valid = world.canPlaceBuilding(bDef, previewGx, previewGy) && world.playerCredits >= bDef.cost
+        val fill = if (valid) previewValidFill else previewInvalidFill
+        val hw = (tileW * 0.5f) * zoom
+        val hh = (tileH * 0.5f) * zoom
+
+        for (dy in 0 until bDef.footprint) {
+            for (dx in 0 until bDef.footprint) {
+                val (cx, cy) = worldToScreen(previewGx + dx + 0.5f, previewGy + dy + 0.5f)
+                diamondPath.reset()
+                diamondPath.moveTo(cx, cy - hh)
+                diamondPath.lineTo(cx + hw, cy)
+                diamondPath.lineTo(cx, cy + hh)
+                diamondPath.lineTo(cx - hw, cy)
+                diamondPath.close()
+                canvas.drawPath(diamondPath, fill)
+                canvas.drawPath(diamondPath, previewStroke)
+            }
+        }
+
+        // Silueta translúcida del edificio
+        val bmp = catalog.getBitmap(bDef.spritePath)
+        if (bmp != null) {
+            val (cx, cy) = worldToScreen(previewGx + bDef.footprint / 2f, previewGy + bDef.footprint / 2f)
+            val targetW = bDef.footprint * tileW * 0.72f * zoom
+            val aspect = bmp.height.toFloat() / max(1, bmp.width)
+            val targetH = targetW * aspect
+            dstRect.set(cx - targetW / 2f, cy - targetH * 0.68f, cx + targetW / 2f, cy + targetH * 0.32f)
+            canvas.drawBitmap(bmp, null, dstRect, ghostBmpPaint)
+        }
+    }
+
     private fun drawEntitiesDepthSorted(canvas: Canvas) {
-        // Lista unificada ordenada por profundidad isométrica (x + y)
         val drawables = mutableListOf<Pair<Float, () -> Unit>>()
+
+        // Árboles y rocas decorativas
+        for (y in 0 until world.mapSize) {
+            for (x in 0 until world.mapSize) {
+                val d = world.decorGrid[y][x]
+                if (d != 0) {
+                    val depth = x + y + 0.5f
+                    drawables.add(depth to { drawDecor(canvas, x + 0.5f, y + 0.5f, d) })
+                }
+            }
+        }
 
         for (b in world.buildings) {
             if (!b.isAlive) continue
@@ -265,6 +427,22 @@ class GameView(
         for ((_, fn) in drawables) fn()
     }
 
+    private fun drawDecor(canvas: Canvas, gx: Float, gy: Float, kind: Int) {
+        val (cx, cy) = worldToScreen(gx, gy)
+        if (kind == 1) {
+            // Árbol isométrico con sombra
+            canvas.drawOval(cx - 16f * zoom, cy - 6f * zoom, cx + 16f * zoom, cy + 8f * zoom, shadowPaint)
+            canvas.drawRect(cx - 3f * zoom, cy - 16f * zoom, cx + 3f * zoom, cy + 2f * zoom, treeTrunkPaint)
+            canvas.drawCircle(cx, cy - 22f * zoom, 15f * zoom, treeLeafPaint)
+            canvas.drawCircle(cx - 4f * zoom, cy - 26f * zoom, 10f * zoom, treeHighlightPaint)
+        } else {
+            // Roca gris con sombra
+            canvas.drawOval(cx - 15f * zoom, cy - 5f * zoom, cx + 15f * zoom, cy + 7f * zoom, shadowPaint)
+            canvas.drawOval(cx - 13f * zoom, cy - 11f * zoom, cx + 12f * zoom, cy + 4f * zoom, rockPaint)
+            canvas.drawOval(cx - 9f * zoom, cy - 10f * zoom, cx + 4f * zoom, cy - 2f * zoom, rockLightPaint)
+        }
+    }
+
     private fun drawBuilding(canvas: Canvas, b: BuildingInstance) {
         val (cx, cy) = worldToScreen(b.centerX, b.centerY)
         val bmp = catalog.getBitmap(b.def.spritePath)
@@ -276,10 +454,6 @@ class GameView(
             dstRect.set(cx - targetW / 2f, cy - targetH * 0.68f, cx + targetW / 2f, cy + targetH * 0.32f)
             canvas.drawBitmap(bmp, null, dstRect, bmpPaint)
             drawHealthBar(canvas, cx, dstRect.top - 8f, targetW * 0.65f, b.hp, b.def.hp, b.owner == "player")
-        } else {
-            val r = targetW * 0.35f
-            hpFillPaint.color = if (b.owner == "player") Color.BLUE else Color.RED
-            canvas.drawRect(cx - r, cy - r, cx + r, cy + r, hpFillPaint)
         }
     }
 
@@ -294,7 +468,6 @@ class GameView(
         val bmp = catalog.getBitmap(u.spritePath)
         if (bmp != null) {
             if (u.isVehicle && u.frameSize > 0) {
-                // Elegir el frame exacto de las 8 direcciones del spritesheet .vxl
                 val fs = u.frameSize
                 val dir = u.facingDir.coerceIn(0, 7)
                 srcRect.set(dir * fs, 0, (dir + 1) * fs, fs)
@@ -338,30 +511,65 @@ class GameView(
                 canvas.drawCircle(x1, y1, 4.5f * zoom, explPaint)
             }
         }
+
+        // Explosiones reales animadas desde spritesheets .SHP
         for (e in world.explosions) {
             val (ex, ey) = worldToScreen(e.x, e.y)
-            val progress = 1f - (e.life / e.maxLife).coerceIn(0f, 1f)
-            val rad = e.maxRadius * 36f * zoom * (0.3f + progress * 0.7f)
-            val alpha = ((1f - progress) * 220f).toInt().coerceIn(0, 255)
-            explPaint.color = Color.argb(alpha, 255, 165, 45)
-            canvas.drawCircle(ex, ey, rad, explPaint)
+            val progress = (1f - (e.life / e.maxLife)).coerceIn(0f, 0.999f)
+            val (sheetPath, frameSize, frames) = when (e.kind) {
+                "large" -> Triple("sprites/fx/exp_large.png", 96, 12)
+                "blue" -> Triple("sprites/fx/exp_blue.png", 64, 10)
+                else -> Triple("sprites/fx/exp_small.png", 64, 10)
+            }
+            val bmp = catalog.getBitmap(sheetPath)
+            if (bmp != null) {
+                val fIdx = (progress * frames).toInt().coerceIn(0, frames - 1)
+                srcRect.set(fIdx * frameSize, 0, (fIdx + 1) * frameSize, frameSize)
+                val drawSize = e.maxRadius * 82f * zoom
+                dstRect.set(ex - drawSize / 2f, ey - drawSize * 0.65f, ex + drawSize / 2f, ey + drawSize * 0.35f)
+                canvas.drawBitmap(bmp, srcRect, dstRect, bmpPaint)
+            } else {
+                val rad = e.maxRadius * 36f * zoom
+                explPaint.color = Color.argb(180, 255, 165, 45)
+                canvas.drawCircle(ex, ey, rad, explPaint)
+            }
         }
     }
 
     private fun drawHudBanner(canvas: Canvas, viewportW: Float) {
-        // Barra superior de estado + botón rápido "SELECCIONAR EJÉRCITO"
         canvas.drawRect(0f, 0f, viewportW, 54f, uiBgPaint)
         val msg = if (pendingBuilding != null) {
-            "TOCA EL MAPA PARA CONSTRUIR: ${pendingBuilding!!.name} (Toca barra lateral para cancelar)"
+            "ARRASTRA O TOCA EL MAPA PARA COLOCAR: ${pendingBuilding!!.name}"
         } else {
             world.statusMessage
         }
-        canvas.drawText(msg, 18f, 36f, smallTextPaint)
+        canvas.drawText(msg, 16f, 36f, smallTextPaint)
 
-        selectAllBtnRect.set(viewportW - 220f, 6f, viewportW - 10f, 48f)
+        // Botón modo Cámara / Recuadro de selección
+        modeToggleBtnRect.set(viewportW - 435f, 6f, viewportW - 228f, 48f)
+        canvas.drawRect(modeToggleBtnRect, if (boxSelectMode) uiModeSelectPaint else uiTabPaint)
+        canvas.drawRect(modeToggleBtnRect, uiBorderPaint)
+        val modeTxt = Paint(smallTextPaint).apply {
+            textSize = 15f
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText(
+            if (boxSelectMode) "MODO: SELECCIÓN" else "MODO: CÁMARA",
+            modeToggleBtnRect.centerX(),
+            modeToggleBtnRect.centerY() + 5f,
+            modeTxt
+        )
+
+        // Botón rápido "SELEC. EJÉRCITO"
+        selectAllBtnRect.set(viewportW - 218f, 6f, viewportW - 10f, 48f)
         canvas.drawRect(selectAllBtnRect, uiTabActivePaint)
-        val btnTxt = Paint(smallTextPaint).apply { color = Color.BLACK; textAlign = Paint.Align.CENTER }
-        canvas.drawText("SELEC. EJÉRCITO", selectAllBtnRect.centerX(), selectAllBtnRect.centerY() + 6f, btnTxt)
+        val btnTxt = Paint(smallTextPaint).apply {
+            textSize = 15f
+            color = Color.BLACK
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("SELEC. EJÉRCITO", selectAllBtnRect.centerX(), selectAllBtnRect.centerY() + 5f, btnTxt)
     }
 
     private fun drawSidebar(canvas: Canvas, leftX: Float) {
@@ -372,20 +580,29 @@ class GameView(
         // 1. Créditos y Energía
         val (pProd, pCons) = world.getPlayerPower()
         val credTxt = Paint(textPaint).apply { color = Color.rgb(255, 220, 60); textAlign = Paint.Align.CENTER }
-        canvas.drawText("$ ${world.playerCredits}", leftX + sidebarWidth / 2f, 38f, credTxt)
+        canvas.drawText("$ ${world.playerCredits}", leftX + sidebarWidth / 2f, 36f, credTxt)
 
         val pwrColor = if (pProd >= pCons) Color.rgb(80, 240, 100) else Color.rgb(255, 80, 80)
         val pwrTxt = Paint(smallTextPaint).apply { color = pwrColor; textAlign = Paint.Align.CENTER }
-        canvas.drawText("ENERGÍA: $pProd / $pCons", leftX + sidebarWidth / 2f, 66f, pwrTxt)
+        canvas.drawText("ENERGÍA: $pProd / $pCons", leftX + sidebarWidth / 2f, 64f, pwrTxt)
 
-        // 2. Mini-radar (minimapa)
+        // 2. Mini-radar interactivo
         val radarSize = min(sidebarWidth - 28f, 150f)
         val radarLeft = leftX + (sidebarWidth - radarSize) / 2f
-        val radarTop = 80f
-        canvas.drawRect(radarLeft, radarTop, radarLeft + radarSize, radarTop + radarSize, hpBgPaint)
-        canvas.drawRect(radarLeft, radarTop, radarLeft + radarSize, radarTop + radarSize, uiBorderPaint)
+        val radarTop = 76f
+        radarRect.set(radarLeft, radarTop, radarLeft + radarSize, radarTop + radarSize)
+        canvas.drawRect(radarRect, hpBgPaint)
+        canvas.drawRect(radarRect, uiBorderPaint)
 
         val scaleR = radarSize / world.mapSize
+        // Mineral en el radar
+        for (y in 0 until world.mapSize step 2) {
+            for (x in 0 until world.mapSize step 2) {
+                if (world.oreGrid[y][x] > 0) {
+                    canvas.drawPoint(radarLeft + x * scaleR, radarTop + y * scaleR, oreMidPaint)
+                }
+            }
+        }
         for (b in world.buildings) {
             if (!b.isAlive) continue
             hpFillPaint.color = if (b.owner == "player") Color.rgb(70, 150, 255) else Color.rgb(255, 65, 65)
@@ -402,10 +619,15 @@ class GameView(
             hpFillPaint.color = if (u.owner == "player") Color.CYAN else Color.RED
             canvas.drawCircle(radarLeft + u.x * scaleR, radarTop + u.y * scaleR, 2.5f, hpFillPaint)
         }
+        // Indicador del centro de cámara en el radar
+        val (cgx, cgy) = screenToWorld(leftX * 0.5f, height * 0.5f)
+        val camRx = (radarLeft + cgx * scaleR).coerceIn(radarRect.left + 8f, radarRect.right - 8f)
+        val camRy = (radarTop + cgy * scaleR).coerceIn(radarRect.top + 8f, radarRect.bottom - 8f)
+        canvas.drawRect(camRx - 12f, camRy - 8f, camRx + 12f, camRy + 8f, previewStroke)
 
         // 3. Pestañas (EDIF, DEF, INF, VEH)
-        val tabsTop = radarTop + radarSize + 14f
-        val tabH = 44f
+        val tabsTop = radarTop + radarSize + 12f
+        val tabH = 42f
         val labels = listOf("EDIF", "DEF", "INF", "VEH")
         val tabW = (sidebarWidth - 20f) / labels.size
         tabRects.clear()
@@ -420,7 +642,7 @@ class GameView(
             canvas.drawText(labels[i], r.centerX(), r.centerY() + 6f, tPaint)
         }
 
-        // 4. Cuadrícula de Cameos (2 columnas)
+        // 4. Cuadrícula de Cameos (precio limpio en esquina superior derecha)
         cameoRects.clear()
         val items: List<Any> = when (activeTab) {
             0 -> catalog.buildingsFor(world.playerFaction).filter { it.role != "defense" && it.role != "hq" }
@@ -429,7 +651,7 @@ class GameView(
             else -> catalog.vehiclesFor(world.playerFaction)
         }
 
-        val gridTop = tabsTop + tabH + 12f
+        val gridTop = tabsTop + tabH + 10f
         val cols = 2
         val cellW = (sidebarWidth - 28f) / cols
         val cellH = cellW * 0.78f
@@ -466,22 +688,29 @@ class GameView(
                 canvas.drawRect(r, uiTabPaint)
             }
 
-            // Resaltar si es el edificio pendiente de colocar
             if (pendingBuilding != null && item == pendingBuilding) {
                 canvas.drawRect(r, selectPaint)
             } else {
                 canvas.drawRect(r, uiBorderPaint)
             }
 
-            // Etiqueta de costo abajo del cameo
-            canvas.drawRect(r.left, r.bottom - 22f, r.right, r.bottom, hpBgPaint)
+            // Etiqueta compacta de costo en esquina superior derecha (sin tapar el texto del cameo)
+            val badgeW = 62f
+            val badgeH = 22f
+            canvas.drawRect(r.right - badgeW, r.top, r.right, r.top + badgeH, hpBgPaint)
             val costTxt = Paint(smallTextPaint).apply {
-                textSize = 15f
+                textSize = 14f
                 textAlign = Paint.Align.CENTER
                 color = if (world.playerCredits >= cost) Color.rgb(255, 230, 90) else Color.rgb(255, 90, 90)
             }
-            canvas.drawText("$$cost", r.centerX(), r.bottom - 5f, costTxt)
+            canvas.drawText("$$cost", r.right - badgeW / 2f, r.top + 16f, costTxt)
         }
+    }
+
+    private fun jumpCameraFromRadar(x: Float, y: Float) {
+        val normX = ((x - radarRect.left) / max(1f, radarRect.width())).coerceIn(0f, 1f)
+        val normY = ((y - radarRect.top) / max(1f, radarRect.height())).coerceIn(0f, 1f)
+        centerCameraOn(normX * world.mapSize, normY * world.mapSize)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -499,16 +728,42 @@ class GameView(
                 lastTouchX = x
                 lastTouchY = y
                 isDragging = false
+                isBoxSelecting = false
+                isDraggingRadar = radarRect.contains(x, y)
+
+                if (isDraggingRadar) {
+                    jumpCameraFromRadar(x, y)
+                    return true
+                }
+
+                // Si estamos colocando edificio y toca el mapa, actualizar vista previa en vivo
+                if (pendingBuilding != null && x < mapViewportW && y > 54f) {
+                    val (gx, gy) = screenToWorld(x, y)
+                    previewGx = gx.toInt()
+                    previewGy = gy.toInt()
+                }
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (isDraggingRadar) {
+                    jumpCameraFromRadar(x, y)
+                    return true
+                }
                 if (x < mapViewportW) {
                     val dx = x - lastTouchX
                     val dy = y - lastTouchY
                     if (hypot((x - downX).toDouble(), (y - downY).toDouble()) > 16.0) {
                         isDragging = true
                     }
-                    if (isDragging) {
+                    if (pendingBuilding != null && y > 54f) {
+                        // Arrastrar vista previa verde/roja del edificio
+                        val (gx, gy) = screenToWorld(x, y)
+                        previewGx = gx.toInt()
+                        previewGy = gy.toInt()
+                    } else if (boxSelectMode && isDragging && downY > 54f) {
+                        isBoxSelecting = true
+                        selectionBox.set(min(downX, x), min(downY, y), max(downX, x), max(downY, y))
+                    } else if (isDragging) {
                         camX += dx
                         camY += dy
                     }
@@ -518,6 +773,40 @@ class GameView(
             }
 
             MotionEvent.ACTION_UP -> {
+                if (isDraggingRadar) {
+                    isDraggingRadar = false
+                    return true
+                }
+                if (isBoxSelecting) {
+                    isBoxSelecting = false
+                    synchronized(worldLock) {
+                        var selectedCount = 0
+                        for (u in world.units) {
+                            if (u.owner == "player" && u.isAlive && !u.isHarvester) {
+                                val (ux, uy) = worldToScreen(u.x, u.y)
+                                u.selected = selectionBox.contains(ux, uy)
+                                if (u.selected) selectedCount++
+                            } else {
+                                u.selected = false
+                            }
+                        }
+                        world.statusMessage = "Recuadro: $selectedCount unidad(es) seleccionada(s)."
+                    }
+                    return true
+                }
+                if (pendingBuilding != null && x < mapViewportW && y > 54f) {
+                    synchronized(worldLock) {
+                        val bDef = pendingBuilding!!
+                        val (gx, gy) = screenToWorld(x, y)
+                        val placed = world.buildPlayerBuilding(bDef, gx.toInt(), gy.toInt())
+                        if (placed) {
+                            pendingBuilding = null
+                            previewGx = -1
+                            previewGy = -1
+                        }
+                    }
+                    return true
+                }
                 if (!isDragging) {
                     synchronized(worldLock) {
                         handleTap(x, y, mapViewportW)
@@ -532,6 +821,8 @@ class GameView(
         // 1. Toque en la barra lateral derecha
         if (x >= mapViewportW) {
             pendingBuilding = null
+            previewGx = -1
+            previewGy = -1
             for ((idx, r) in tabRects.withIndex()) {
                 if (r.contains(x, y)) {
                     activeTab = idx
@@ -543,7 +834,10 @@ class GameView(
                     when (item) {
                         is BuildingDef -> {
                             pendingBuilding = item
-                            world.statusMessage = "Toca el mapa para colocar: ${item.name}"
+                            val (cgx, cgy) = screenToWorld(mapViewportW * 0.5f, height * 0.5f)
+                            previewGx = cgx.toInt()
+                            previewGy = cgy.toInt()
+                            world.statusMessage = "Arrastra o toca en verde para colocar: ${item.name}"
                         }
                         is com.ra2mobile.port.data.InfantryDef -> world.trainPlayerInfantry(item)
                         is com.ra2mobile.port.data.VehicleDef -> world.trainPlayerVehicle(item)
@@ -554,7 +848,18 @@ class GameView(
             return
         }
 
-        // 2. Botón rápido "SELECCIONAR EJÉRCITO"
+        // 2. Botón alternar modo Cámara / Selección por recuadro
+        if (modeToggleBtnRect.contains(x, y)) {
+            boxSelectMode = !boxSelectMode
+            world.statusMessage = if (boxSelectMode) {
+                "Modo SELECCIÓN: arrastra el dedo para encerrar unidades."
+            } else {
+                "Modo CÁMARA: arrastra el dedo para mover el mapa."
+            }
+            return
+        }
+
+        // 3. Botón rápido "SELECCIONAR EJÉRCITO"
         if (selectAllBtnRect.contains(x, y)) {
             var count = 0
             for (u in world.units) {
@@ -566,18 +871,9 @@ class GameView(
             return
         }
 
-        // 3. Toque en el mapa isométrico
+        // 4. Toque en el mapa isométrico
         val (gx, gy) = screenToWorld(x, y)
 
-        // Si hay edificio pendiente de construir -> colocarlo
-        val bDef = pendingBuilding
-        if (bDef != null) {
-            val placed = world.buildPlayerBuilding(bDef, gx.toInt(), gy.toInt())
-            if (placed) pendingBuilding = null
-            return
-        }
-
-        // ¿Tocó un enemigo? -> Ordenar ataque a unidades seleccionadas
         val tappedEnemyUnit = world.units.firstOrNull {
             it.owner != "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.3
         }
@@ -598,7 +894,6 @@ class GameView(
             return
         }
 
-        // ¿Tocó una unidad propia? -> Seleccionarla
         val tappedOwn = world.units.firstOrNull {
             it.owner == "player" && it.isAlive && hypot((it.x - gx).toDouble(), (it.y - gy).toDouble()) < 1.3
         }
@@ -608,7 +903,6 @@ class GameView(
             return
         }
 
-        // Si hay unidades seleccionadas y tocó terreno libre -> mover en formación
         if (selectedUnits.isNotEmpty()) {
             val cols = max(1, kotlin.math.ceil(kotlin.math.sqrt(selectedUnits.size.toDouble())).toInt())
             for ((idx, u) in selectedUnits.withIndex()) {
@@ -624,4 +918,3 @@ class GameView(
         }
     }
 }
-

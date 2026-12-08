@@ -63,3 +63,4 @@ class ApkFileProvider : ContentProvider() {
         val APK_URI: Uri = Uri.parse("content://$AUTHORITY/update.apk")
     }
 }
+

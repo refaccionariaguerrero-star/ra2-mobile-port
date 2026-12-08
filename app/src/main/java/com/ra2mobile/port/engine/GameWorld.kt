@@ -82,14 +82,15 @@ class Projectile(
 )
 
 /**
- * Efecto visual de explosión / impacto.
+ * Efecto visual de explosión / impacto animado desde spritesheet .SHP real.
  */
 class Explosion(
     val x: Float,
     val y: Float,
     val maxRadius: Float,
-    var life: Float = 0.35f,
-    val maxLife: Float = 0.35f
+    val kind: String = "small", // "small", "large", "blue"
+    var life: Float = 0.42f,
+    val maxLife: Float = 0.42f
 )
 
 /**
@@ -104,13 +105,16 @@ class GameWorld(
 
     // Cantidad de mineral en cada celda (0 = terreno normal)
     val oreGrid = Array(mapSize) { IntArray(mapSize) }
-    // Variación visual del terreno (0=pasto, 1=tierra, 2=pasto oscuro)
+    // Variación visual del terreno (0=pasto, 1=tierra, 2=pasto oscuro, 3=camino)
     val terrainGrid = Array(mapSize) { IntArray(mapSize) }
+    // Decoración del terreno (0=nada, 1=árbol, 2=roca)
+    val decorGrid = Array(mapSize) { IntArray(mapSize) }
 
     val buildings = mutableListOf<BuildingInstance>()
     val units = mutableListOf<UnitInstance>()
     val projectiles = mutableListOf<Projectile>()
     val explosions = mutableListOf<Explosion>()
+    val pendingSounds = mutableListOf<String>()
 
     var playerCredits: Int = catalog.startingCredits
     var aiCredits: Int = catalog.startingCredits
@@ -130,9 +134,11 @@ class GameWorld(
         val rng = Random(42)
         for (y in 0 until mapSize) {
             for (x in 0 until mapSize) {
+                val diagDist = kotlin.math.abs(x - y)
                 terrainGrid[y][x] = when {
-                    (x + y) % 7 == 0 && rng.nextFloat() < 0.35f -> 1
-                    rng.nextFloat() < 0.25f -> 2
+                    diagDist <= 1 && x in 4..(mapSize - 5) -> 3 // Camino central entre bases
+                    (x * 3 + y * 5) % 11 == 0 && rng.nextFloat() < 0.45f -> 1
+                    rng.nextFloat() < 0.30f -> 2
                     else -> 0
                 }
             }
@@ -142,7 +148,19 @@ class GameWorld(
         placeOrePatch(6, 11, 2)
         placeOrePatch(mapSize - 10, mapSize - 7, 3)
         placeOrePatch(mapSize - 7, mapSize - 12, 2)
-        placeOrePatch(mapSize / 2, mapSize / 2, 4)
+        placeOrePatch(mapSize / 2, mapSize / 2, 3)
+
+        // Árboles y rocas decorativas fuera de las bases y caminos
+        for (y in 2 until mapSize - 2) {
+            for (x in 2 until mapSize - 2) {
+                val nearBases = (x < 10 && y < 10) || (x > mapSize - 11 && y > mapSize - 11)
+                if (!nearBases && oreGrid[y][x] == 0 && terrainGrid[y][x] != 3) {
+                    val roll = rng.nextFloat()
+                    if (roll < 0.045f) decorGrid[y][x] = 1      // Árbol
+                    else if (roll < 0.065f) decorGrid[y][x] = 2 // Roca
+                }
+            }
+        }
     }
 
     private fun placeOrePatch(cx: Int, cy: Int, radius: Int) {
@@ -231,6 +249,7 @@ class GameWorld(
         }
         playerCredits -= def.cost
         addBuilding(def, "player", gx, gy)
+        pendingSounds.add("place")
         // Si es refinería, regala un recolector gratis como en Red Alert 2
         if (def.role == "refinery") {
             val harv = catalog.vehiclesFor(playerFaction).firstOrNull { it.role == "harvester" }
@@ -472,7 +491,8 @@ class GameWorld(
                 val isElectric = b.def.id == "TESLA" || b.def.id == "GASONIC"
                 val color = if (b.def.id == "TESLA") 0xFF66E0FF.toInt() else 0xFFFFD84D.toInt()
                 projectiles.add(Projectile(b.centerX, b.centerY, b.centerX, b.centerY, target.x, target.y, color, isElectric))
-                explosions.add(Explosion(target.x, target.y, 0.55f))
+                explosions.add(Explosion(target.x, target.y, 0.7f, if (isElectric) "blue" else "small"))
+                pendingSounds.add(if (isElectric) "laser" else "cannon")
             }
         }
     }
@@ -487,7 +507,13 @@ class GameWorld(
             else -> 0xFFFFFF88.toInt()
         }
         projectiles.add(Projectile(u.x, u.y, u.x, u.y, tx, ty, color, isBeam))
-        explosions.add(Explosion(tx, ty, if (u.isVehicle) 0.65f else 0.35f))
+        val expKind = if (isBeam) "blue" else "small"
+        explosions.add(Explosion(tx, ty, if (u.isVehicle) 0.75f else 0.45f, expKind))
+        pendingSounds.add(when {
+            isBeam -> "laser"
+            u.isVehicle -> "cannon"
+            else -> "gun"
+        })
     }
 
     private fun moveToward(u: UnitInstance, tx: Float, ty: Float, dt: Float): Boolean {
@@ -569,13 +595,15 @@ class GameWorld(
     private fun cleanupAndCheckWin() {
         units.removeAll { u ->
             if (!u.isAlive) {
-                explosions.add(Explosion(u.x, u.y, if (u.isVehicle) 1.1f else 0.5f, 0.45f, 0.45f))
+                explosions.add(Explosion(u.x, u.y, if (u.isVehicle) 1.25f else 0.65f, if (u.isVehicle) "large" else "small", 0.55f, 0.55f))
+                if (u.isVehicle) pendingSounds.add("explode")
                 true
             } else false
         }
         buildings.removeAll { b ->
             if (!b.isAlive) {
-                explosions.add(Explosion(b.centerX, b.centerY, 1.8f, 0.6f, 0.6f))
+                explosions.add(Explosion(b.centerX, b.centerY, 2.0f, "large", 0.70f, 0.70f))
+                pendingSounds.add("explode")
                 true
             } else false
         }

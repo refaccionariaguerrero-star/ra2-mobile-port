@@ -5,27 +5,43 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.SoundPool
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.ra2mobile.port.update.AppUpdater
 
 /**
- * Menú Principal nativo usando el fondo (mainmenubg.png), botones y audio (button.wav)
- * reales extraídos de Mental Omega.
+ * Menú Principal nativo usando el fondo real (mainmenubg.png) y audio (button.wav)
+ * extraídos de Mental Omega, con diseño adaptable en dp para cualquier pantalla Android.
  */
 class MainActivity : Activity() {
 
     private var selectedFaction = "allies"
     private var soundPool: SoundPool? = null
     private var clickSoundId: Int = 0
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    private fun roundedBg(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, radiusDp: Int = 6): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(1), strokeColor)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,9 +56,7 @@ class MainActivity : Activity() {
             assets.openFd("ra2/audio/button.wav").use { afd ->
                 clickSoundId = soundPool?.load(afd, 1) ?: 0
             }
-        } catch (_: Exception) {
-            // Audio opcional si está comprimido en APK
-        }
+        } catch (_: Exception) {}
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -65,63 +79,72 @@ class MainActivity : Activity() {
             )
         )
 
-        // Panel lateral derecho con controles estilo RA2
+        // Panel lateral derecho adaptable en dp
         val menuPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(36, 36, 36, 36)
-            setBackgroundColor(Color.argb(185, 10, 14, 24))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedBg(Color.argb(215, 12, 16, 26), Color.rgb(90, 105, 130), 8)
         }
 
         val titleView = TextView(this).apply {
-            text = "RED ALERT 2\nMENTAL OMEGA MOBILE"
-            textSize = 20f
+            text = "RED ALERT 2\nMENTAL OMEGA"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(255, 210, 70))
+            setTextColor(Color.rgb(255, 212, 70))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, dp(8))
         }
         menuPanel.addView(titleView)
 
         val factionLabel = TextView(this).apply {
             text = "FACCIÓN: ALIADOS (AZUL)"
-            textSize = 14f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(120, 185, 255))
+            setTextColor(Color.rgb(120, 190, 255))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 14)
+            setPadding(0, 0, 0, dp(8))
         }
         menuPanel.addView(factionLabel)
 
-        val factionBtn = Button(this).apply {
-            text = "CAMBIAR FACCIÓN"
-            setBackgroundColor(Color.rgb(35, 55, 95))
-            setTextColor(Color.WHITE)
+        val btnWidth = dp(215)
+
+        fun makeBtn(label: String, bgColor: Int, txtColor: Int, bottomDp: Int = 8): Button {
+            return Button(this).apply {
+                text = label
+                isAllCaps = false
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(txtColor)
+                background = roundedBg(bgColor, Color.argb(120, 255, 255, 255), 5)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                minHeight = 0
+                minimumHeight = 0
+                layoutParams = LinearLayout.LayoutParams(btnWidth, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(bottomDp)
+                }
+            }
+        }
+
+        val factionBtn = makeBtn("Cambiar Facción", Color.rgb(35, 65, 115), Color.WHITE).apply {
             setOnClickListener {
                 playClick()
                 if (selectedFaction == "allies") {
                     selectedFaction = "soviet"
                     factionLabel.text = "FACCIÓN: SOVIÉTICOS (ROJO)"
-                    factionLabel.setTextColor(Color.rgb(255, 110, 110))
-                    setBackgroundColor(Color.rgb(110, 30, 30))
+                    factionLabel.setTextColor(Color.rgb(255, 115, 115))
+                    background = roundedBg(Color.rgb(125, 32, 32), Color.argb(120, 255, 255, 255), 5)
                 } else {
                     selectedFaction = "allies"
                     factionLabel.text = "FACCIÓN: ALIADOS (AZUL)"
-                    factionLabel.setTextColor(Color.rgb(120, 185, 255))
-                    setBackgroundColor(Color.rgb(35, 55, 95))
+                    factionLabel.setTextColor(Color.rgb(120, 190, 255))
+                    background = roundedBg(Color.rgb(35, 65, 115), Color.argb(120, 255, 255, 255), 5)
                 }
             }
         }
-        menuPanel.addView(factionBtn, LinearLayout.LayoutParams(340, 110).apply {
-            bottomMargin = 20
-        })
+        menuPanel.addView(factionBtn)
 
-        val skirmishBtn = Button(this).apply {
-            text = "▶  INICIAR ESCARAMUZA"
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            setBackgroundColor(Color.rgb(190, 140, 20))
-            setTextColor(Color.BLACK)
+        val skirmishBtn = makeBtn("▶ Iniciar Escaramuza", Color.rgb(205, 150, 25), Color.BLACK).apply {
             setOnClickListener {
                 playClick()
                 val intent = Intent(this@MainActivity, GameActivity::class.java)
@@ -129,23 +152,17 @@ class MainActivity : Activity() {
                 startActivity(intent)
             }
         }
-        menuPanel.addView(skirmishBtn, LinearLayout.LayoutParams(340, 120).apply {
-            bottomMargin = 16
-        })
+        menuPanel.addView(skirmishBtn)
 
         val updateStatusView = TextView(this).apply {
             text = "Versión v${AppUpdater.getCurrentVersion(this@MainActivity)}"
-            textSize = 12f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.rgb(190, 205, 225))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, dp(6))
         }
 
-        val updateBtn = Button(this).apply {
-            text = "↻  BUSCAR ACTUALIZACIÓN"
-            textSize = 13f
-            setBackgroundColor(Color.rgb(30, 85, 65))
-            setTextColor(Color.WHITE)
+        val updateBtn = makeBtn("↻ Buscar Actualización", Color.rgb(28, 95, 70), Color.WHITE, bottomDp = 4).apply {
             setOnClickListener {
                 playClick()
                 AppUpdater.checkForUpdate(this@MainActivity) { status ->
@@ -153,30 +170,32 @@ class MainActivity : Activity() {
                 }
             }
         }
-        menuPanel.addView(updateBtn, LinearLayout.LayoutParams(340, 96).apply {
-            bottomMargin = 10
-        })
+        menuPanel.addView(updateBtn)
         menuPanel.addView(updateStatusView)
 
-        val exitBtn = Button(this).apply {
-            text = "SALIR"
-            setBackgroundColor(Color.rgb(45, 45, 55))
-            setTextColor(Color.LTGRAY)
+        val exitBtn = makeBtn("Salir", Color.rgb(52, 54, 66), Color.LTGRAY, bottomDp = 0).apply {
             setOnClickListener {
                 playClick()
                 finish()
             }
         }
-        menuPanel.addView(exitBtn, LinearLayout.LayoutParams(340, 90))
+        menuPanel.addView(exitBtn)
+
+        val scrollContainer = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(menuPanel)
+        }
 
         val panelLp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.END or Gravity.CENTER_VERTICAL
         ).apply {
-            rightMargin = 48
+            rightMargin = dp(18)
+            topMargin = dp(8)
+            bottomMargin = dp(8)
         }
-        root.addView(menuPanel, panelLp)
+        root.addView(scrollContainer, panelLp)
 
         setContentView(root)
         hideSystemUi()
@@ -203,4 +222,3 @@ class MainActivity : Activity() {
         soundPool = null
     }
 }
-

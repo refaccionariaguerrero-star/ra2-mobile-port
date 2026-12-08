@@ -13,3 +13,4 @@ Port nativo en **Kotlin para Android** inspirado en *Command & Conquer: Red Aler
 ## Estructura
 - `tools/` — Extractores en Python (`.mix`, `.pal`, `.shp`, `.vxl`, `.pcx`, `rulesmo.ini`).
 - `app/` — Aplicación Android nativa en Kotlin (`minSdk 26`, `compileSdk 34`).
+
